@@ -1,0 +1,592 @@
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from collections import defaultdict
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from gold_pet.config import cache_dir, load_config  # noqa: E402
+from gold_pet.controller import GoldPetController  # noqa: E402
+from gold_pet.data_source import (  # noqa: E402
+    GoldDataSource,
+    parse_bar_payload,
+    parse_daily_payload,
+    parse_quote_fields,
+)
+from gold_pet.engine import TradingEngine  # noqa: E402
+from gold_pet.intraday import IntradayRecorder  # noqa: E402
+from gold_pet.market import (  # noqa: E402
+    in_trading_window,
+    market_status,
+    session_name,
+    trade_day_for,
+    trading_status,
+)
+from gold_pet.masters import MasterMemory  # noqa: E402
+from gold_pet.models import Bar, IntradayPoint, Quote, Signal  # noqa: E402
+from gold_pet.pet_render import (  # noqa: E402
+    BALL_KEY_COLOR,
+    BALL_SIZE,
+    STRATEGY_POPUP_W,
+    WINDOW_H,
+    WINDOW_W,
+    render_ball,
+    render_pet,
+    render_strategy_panel,
+)
+from gold_pet.state import _account_attitude, make_snapshot  # noqa: E402
+
+
+class MarketTimeTest(unittest.TestCase):
+    def test_trade_day_mapping(self) -> None:
+        # 周二凌晨属于周一晚盘，但交易日是周二
+        self.assertEqual(trade_day_for(datetime(2026, 12, 22, 1, 0)), date(2026, 12, 22))
+        # 周五夜盘与周六凌晨都属于下周一
+        self.assertEqual(trade_day_for(datetime(2026, 12, 25, 21, 30)), date(2026, 12, 28))
+        self.assertEqual(trade_day_for(datetime(2026, 12, 26, 1, 0)), date(2026, 12, 28))
+        # 周一白天属于周一
+        self.assertEqual(trade_day_for(datetime(2026, 12, 21, 9, 0)), date(2026, 12, 21))
+        # 周一收盘后仍归周一交易日，20:30 后才切到周二
+        self.assertEqual(trade_day_for(datetime(2026, 12, 21, 19, 0)), date(2026, 12, 21))
+        self.assertEqual(trade_day_for(datetime(2026, 12, 21, 21, 0)), date(2026, 12, 22))
+
+    def test_sessions(self) -> None:
+        self.assertEqual(session_name(datetime(2026, 12, 22, 10, 0)), "日盘")
+        self.assertIsNone(session_name(datetime(2026, 12, 22, 12, 0)))
+        self.assertEqual(session_name(datetime(2026, 12, 22, 21, 0)), "夜盘")
+        self.assertEqual(session_name(datetime(2026, 12, 22, 2, 0)), "夜盘")
+        self.assertEqual(session_name(datetime(2026, 12, 26, 2, 0)), "夜盘")
+        self.assertIsNone(session_name(datetime(2026, 12, 21, 2, 0)))
+
+    def test_market_status_stale_quote(self) -> None:
+        status, is_open = market_status(
+            datetime(2026, 12, 22, 10, 0), datetime(2026, 12, 22, 9, 50)
+        )
+        self.assertFalse(is_open)
+        self.assertIn("延迟", status)
+        status, is_open = market_status(
+            datetime(2026, 12, 22, 10, 0), datetime(2026, 12, 22, 9, 59, 30)
+        )
+        self.assertTrue(is_open)
+        self.assertIn("交易中", status)
+
+    def test_user_trading_window(self) -> None:
+        self.assertTrue(in_trading_window(datetime(2026, 12, 22, 8, 30)))
+        self.assertTrue(in_trading_window(datetime(2026, 12, 22, 12, 0)))
+        self.assertFalse(in_trading_window(datetime(2026, 12, 22, 12, 1)))
+        self.assertFalse(in_trading_window(datetime(2026, 12, 22, 13, 29)))
+        self.assertTrue(in_trading_window(datetime(2026, 12, 22, 13, 30)))
+        self.assertTrue(in_trading_window(datetime(2026, 12, 22, 17, 30)))
+        self.assertFalse(in_trading_window(datetime(2026, 12, 22, 17, 31)))
+        self.assertFalse(in_trading_window(datetime(2026, 12, 26, 10, 0)))
+
+    def test_trading_status_view_only_outside_window(self) -> None:
+        status, live, window_open, can_trade = trading_status(
+            datetime(2026, 12, 22, 10, 0), datetime(2026, 12, 22, 9, 59, 30)
+        )
+        self.assertTrue(live)
+        self.assertTrue(window_open)
+        self.assertTrue(can_trade)
+        self.assertIn("交易中", status)
+        status, live, window_open, can_trade = trading_status(
+            datetime(2026, 12, 22, 21, 0), datetime(2026, 12, 22, 20, 59, 30)
+        )
+        self.assertTrue(live)
+        self.assertFalse(window_open)
+        self.assertFalse(can_trade)
+        self.assertIn("仅查看", status)
+        status, live, window_open, can_trade = trading_status(
+            datetime(2026, 12, 22, 11, 45), datetime(2026, 12, 22, 11, 30)
+        )
+        self.assertFalse(live)
+        self.assertTrue(window_open)
+        self.assertTrue(can_trade)
+        self.assertIn("交易时段", status)
+        self.assertNotIn("休市", status)
+        status, live, window_open, can_trade = trading_status(
+            datetime(2026, 12, 22, 15, 30), None
+        )
+        self.assertFalse(live)
+        self.assertTrue(window_open)
+        self.assertTrue(can_trade)
+        self.assertIn("交易时段", status)
+
+
+class IntradayRecorderTest(unittest.TestCase):
+    DATA_DIR = ROOT / "tests" / "_intraday_data"
+
+    def setUp(self) -> None:
+        self.DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+    @staticmethod
+    def _quote(now: datetime, price: float = 790.5) -> Quote:
+        return Quote(
+            name="测试",
+            price=price,
+            open=0.0,
+            high=0.0,
+            low=0.0,
+            prev_settlement=0.0,
+            bid=0.0,
+            ask=0.0,
+            volume=0.0,
+            open_interest=0.0,
+            quote_time=now,
+            source="test",
+            fetched_at=now,
+        )
+
+    @staticmethod
+    def _fresh_file(symbol: str, day: date) -> Path:
+        path = IntradayRecorderTest.DATA_DIR / f"{symbol}_{day.isoformat()}.csv"
+        if path.exists():
+            path.unlink()
+        return path
+
+    def test_sampling_every_ten_seconds(self) -> None:
+        path = self._fresh_file("TEST_SAMPLE", date(2026, 12, 22))
+        recorder = IntradayRecorder(self.DATA_DIR, symbol="TEST_SAMPLE", sample_seconds=10)
+        start = datetime(2026, 12, 22, 10, 0, 0)
+        quote = self._quote(start)
+        self.assertTrue(recorder.update(now=start, quote=quote, bars=[], monotonic_value=0))
+        self.assertFalse(
+            recorder.update(
+                now=start + timedelta(seconds=5), quote=quote, bars=[], monotonic_value=5
+            )
+        )
+        self.assertTrue(
+            recorder.update(
+                now=start + timedelta(seconds=11), quote=quote, bars=[], monotonic_value=11
+            )
+        )
+        self.assertEqual(len(recorder.points), 2)
+        self.assertIsNotNone(recorder.csv_path)
+        rows = path.read_text(encoding="utf-8").strip().splitlines()
+        self.assertEqual(len(rows), 3)  # header + 2 points
+
+    def test_bar_backfill_only_uses_today_and_past(self) -> None:
+        self._fresh_file("TEST_BACKFILL", date(2026, 12, 22))
+        recorder = IntradayRecorder(self.DATA_DIR, symbol="TEST_BACKFILL")
+        now = datetime(2026, 12, 22, 11, 0, 0)
+        bars = [
+            Bar(datetime(2026, 12, 22, 9, 0), 789, 791, 788, 790),
+            Bar(datetime(2026, 12, 22, 10, 0), 790, 792, 789, 791),
+            Bar(datetime(2026, 12, 22, 12, 0), 791, 793, 790, 792),
+            Bar(datetime(2026, 12, 23, 0, 0), 792, 794, 791, 793),
+        ]
+        recorder.update(now=now, quote=None, bars=bars, monotonic_value=0)
+        self.assertEqual(
+            [point.ts for point in recorder.points],
+            [datetime(2026, 12, 22, 9, 0), datetime(2026, 12, 22, 10, 0)],
+        )
+
+
+class ParseTest(unittest.TestCase):
+    def test_quote_fields(self) -> None:
+        fields = [
+            "黄金连续",
+            "105836",
+            "786.840",
+            "795.900",
+            "780.280",
+            "0.000",
+            "781.760",
+            "781.800",
+            "781.780",
+            "0.000",
+            "790.320",
+            "6",
+            "2",
+            "170446.000",
+            "204884",
+            "沪",
+            "黄金",
+            "2026-12-22",
+            "1",
+        ]
+        now = datetime(2026, 12, 22, 11, 0, 0)
+        quote = parse_quote_fields(fields, symbol="AU0", fetched_at=now)
+        self.assertAlmostEqual(quote.price, 781.78)
+        self.assertAlmostEqual(quote.prev_settlement, 790.32)
+        self.assertAlmostEqual(quote.high, 795.90)
+        self.assertEqual(quote.quote_time, datetime(2026, 12, 22, 10, 58, 36))
+        self.assertAlmostEqual(quote.change, 781.78 - 790.32)
+
+    def test_forming_bar_is_excluded(self) -> None:
+        payload = [
+            {"d": "2026-12-22 10:45:00", "o": "782", "h": "783", "l": "781", "c": "782.5", "v": "10", "p": "1"},
+            {"d": "2026-12-22 11:00:00", "o": "782", "h": "783", "l": "781", "c": "782.8", "v": "20", "p": "1"},
+            {"d": "2026-12-22 11:15:00", "o": "782", "h": "783", "l": "781", "c": "782.9", "v": "30", "p": "1"},
+        ]
+        # 10:58 时 11:00/11:15 两根K线尚未收盘
+        bars = parse_bar_payload(payload, now=datetime(2026, 12, 22, 10, 58, 0))
+        self.assertEqual([bar.ts.strftime("%H:%M") for bar in bars], ["10:45"])
+        # 11:05 时 11:00 已收盘，11:15 仍在形成
+        bars = parse_bar_payload(payload, now=datetime(2026, 12, 22, 11, 5, 0))
+        self.assertEqual([bar.ts.strftime("%H:%M") for bar in bars], ["10:45", "11:00"])
+        # 足够晚时三根都已收盘
+        bars = parse_bar_payload(payload, now=datetime(2026, 12, 22, 11, 17, 0))
+        self.assertEqual(
+            [bar.ts.strftime("%H:%M") for bar in bars], ["10:45", "11:00", "11:15"]
+        )
+
+    def test_daily_sorting(self) -> None:
+        payload = [
+            {"d": "2026-12-21", "o": "791.1", "h": "798.8", "l": "785.62", "c": "790.66", "v": "1", "p": "2", "s": "790.32"},
+            {"d": "2026-12-18", "o": "798.5", "h": "805.0", "l": "792.82", "c": "794.08", "v": "1", "p": "2", "s": "797.54"},
+        ]
+        rows = parse_daily_payload(payload)
+        self.assertEqual([row.day for row in rows], [date(2026, 12, 18), date(2026, 12, 21)])
+        self.assertAlmostEqual(rows[-1].settlement, 790.32)
+
+
+def _load_history() -> tuple[object, list, list, object]:
+    ds = GoldDataSource(cache_dir())
+    cached_bars = ds.load_bars_cache(5)
+    cached_daily = ds.load_daily_cache()
+    cached_quote = ds.load_quote_cache()
+    if not cached_bars or not cached_daily:
+        bars = ds.fetch_bars(5)
+        daily = ds.fetch_daily()
+    else:
+        bars = cached_bars[0]
+        daily = cached_daily[0]
+    quote = cached_quote[0] if cached_quote else None
+    return ds, bars, daily, quote
+
+
+class EngineTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.cfg = load_config()
+        cls.ds, cls.bars, cls.daily, cls.quote = _load_history()
+        cls.now = cls.bars[-1].ts + timedelta(minutes=1)
+        cls.engine = TradingEngine(config=cls.cfg, bars=cls.bars, daily=cls.daily, now=cls.now)
+
+    def test_five_independent_accounts(self) -> None:
+        self.assertEqual(len(self.engine.accounts), 5)
+        for account in self.engine.accounts.values():
+            self.assertEqual(account.initial_capital, self.engine.initial_capital)
+            self.assertEqual(account.initial_capital, 5 * self.engine.start_price)
+
+    def test_position_fee_and_daily_limit_invariants(self) -> None:
+        cfg = self.cfg
+        for key, account in self.engine.accounts.items():
+            self.assertGreater(len(account.trades), 0, f"{key} 没有交易，历史窗口可能不完整")
+            position = cfg["initial_position_g"]
+            cash = cfg["initial_cash_g"] * self.engine.start_price
+            realized = 0.0
+            fees = 0.0
+            for index, trade in enumerate(account.trades, start=1):
+                self.assertEqual(trade.trade_id, index)
+                self.assertEqual(trade.grams, cfg["trade_grams"])
+                if trade.side == "BUY":
+                    self.assertEqual(trade.fee, 0.0)
+                    cash -= trade.price * trade.grams
+                    position += trade.grams
+                    self.assertGreaterEqual(cash, -1e-6)
+                    self.assertLessEqual(position, cfg["max_position_g"])
+                else:
+                    expected_fee = trade.price * trade.grams * cfg["sell_fee_rate"]
+                    self.assertAlmostEqual(trade.fee, expected_fee, places=9)
+                    expected_realized = (
+                        (trade.price - trade.avg_cost_before) * trade.grams - trade.fee
+                    )
+                    self.assertAlmostEqual(trade.realized_pnl, expected_realized, places=6)
+                    cash += trade.price * trade.grams - trade.fee
+                    position -= trade.grams
+                    self.assertGreaterEqual(position, 0)
+                    realized += trade.realized_pnl
+                    fees += trade.fee
+                self.assertEqual(trade.position_after, position)
+                self.assertAlmostEqual(trade.cash_after, cash, places=6)
+                self.assertGreaterEqual(trade.ts, self.engine.bars[self.engine.start_index].ts)
+                self.assertTrue(in_trading_window(trade.ts), f"{key} 在非交易时段成交")
+                self.assertEqual(trade.ts.minute % 5, 0, f"{key} 成交时间不是5分钟整")
+            counts: dict[date, int] = defaultdict(int)
+            buy_counts: dict[date, int] = defaultdict(int)
+            cooldown = timedelta(minutes=cfg["entry_cooldown_minutes"])
+            for index, trade in enumerate(account.trades):
+                counts[trade.trade_day] += 1
+                if trade.side == "BUY":
+                    buy_counts[trade.trade_day] += 1
+                    if index > 0:
+                        self.assertGreaterEqual(
+                            trade.ts - account.trades[index - 1].ts,
+                            cooldown,
+                            f"{key} 在冷静期内再次买入",
+                        )
+            self.assertEqual(dict(counts), account.daily_counts)
+            self.assertLessEqual(max(account.daily_counts.values()), cfg["daily_trade_limit"])
+            self.assertLessEqual(
+                max(buy_counts.values(), default=0),
+                cfg["max_buys_per_day"],
+                f"{key} 当日买入超出预留额度",
+            )
+            self.assertAlmostEqual(account.realized_pnl, realized, places=6)
+            self.assertAlmostEqual(account.total_fees, fees, places=6)
+            last = account.equity_curve[-1]
+            self.assertAlmostEqual(last.equity, account.cash + account.position * last.price, places=6)
+            self.assertEqual(len(account.equity_curve), len(account.signals))
+
+    def test_daily_limit_and_position_cap_are_enforced(self) -> None:
+        cfg = dict(self.cfg)
+        cfg["daily_trade_limit"] = 1
+        cfg["max_position_g"] = 1
+        cfg["initial_cash_g"] = 1.0
+        engine = TradingEngine(config=cfg, bars=self.bars, daily=self.daily, now=self.now)
+        for account in engine.accounts.values():
+            self.assertLessEqual(max(account.daily_counts.values(), default=0), 1)
+            self.assertLessEqual(account.position, 1)
+            for trade in account.trades:
+                self.assertLessEqual(trade.position_after, 1)
+
+    def test_causality_prefix(self) -> None:
+        # 截断数据后只应丢失截断点之后的信号；之前的成交必须完全一致。
+        cutoff_index = 600
+        truncated = TradingEngine(
+            config=self.cfg, bars=self.bars[:cutoff_index], daily=self.daily, now=self.now
+        )
+        cutoff = truncated.last_processed_ts
+        for key, full_account in self.engine.accounts.items():
+            full_trades = [(t.ts, t.side, t.price) for t in full_account.trades if t.ts <= cutoff]
+            trunc_trades = [
+                (t.ts, t.side, t.price) for t in truncated.accounts[key].trades
+            ]
+            self.assertEqual(full_trades, trunc_trades, key)
+
+    def test_grid_take_profit_is_fee_aware(self) -> None:
+        account = self.engine.accounts["grid"]
+        sells = [trade for trade in account.trades if trade.side == "SELL"]
+        self.assertGreater(len(sells), 0)
+        for trade in sells:
+            self.assertGreater(trade.realized_pnl, 0.0)
+
+    def test_strategy_attitude_mapping(self) -> None:
+        ts = datetime(2026, 12, 22, 10, 0)
+        buy_waiting = Signal(
+            strategy_key="hft",
+            bar_ts=ts,
+            bias="BUY",
+            action="HOLD",
+            grams=1,
+            price=780.0,
+            reason="金叉",
+            executed=False,
+            block_reason="非交易时段，仅展示",
+        )
+        sell_done = Signal(
+            strategy_key="hft",
+            bar_ts=ts,
+            bias="SELL",
+            action="SELL",
+            grams=1,
+            price=780.0,
+            reason="死叉",
+            executed=True,
+        )
+        hold = Signal(
+            strategy_key="hft",
+            bar_ts=ts,
+            bias="HOLD",
+            action="HOLD",
+            grams=0,
+            price=780.0,
+            reason="等待",
+        )
+        self.assertEqual(_account_attitude(buy_waiting, 0), ("准备买入", "up"))
+        self.assertEqual(_account_attitude(sell_done, 0), ("看跌", "down"))
+        self.assertEqual(_account_attitude(hold, 2), ("看多", "up"))
+        self.assertEqual(_account_attitude(hold, 0), ("观望", "flat"))
+        self.assertEqual(_account_attitude(None, 0), ("观望", "flat"))
+
+    def test_signals_outside_window_are_not_executed(self) -> None:
+        for key, account in self.engine.accounts.items():
+            for signal in account.signals:
+                if signal.bias in ("BUY", "SELL") and not in_trading_window(signal.bar_ts):
+                    self.assertFalse(signal.executed, f"{key} 非交易时段执行了信号")
+                    self.assertIsNotNone(signal.block_reason)
+                    self.assertTrue(signal.block_reason.startswith("非交易时段"))
+                    self.assertEqual(signal.action, "HOLD")
+        for account in self.engine.accounts.values():
+            for trade in account.trades:
+                self.assertTrue(in_trading_window(trade.ts))
+
+    def test_snapshot_and_pet_render(self) -> None:
+        points = (
+            IntradayPoint(datetime(2026, 12, 22, 9, 0), 790.0, source="5m"),
+            IntradayPoint(datetime(2026, 12, 22, 10, 0), 791.0, source="5m"),
+        )
+        snapshot = make_snapshot(
+            engine=self.engine,
+            quote=self.quote,
+            config=self.cfg,
+            now=self.now,
+            loading=False,
+            error=None,
+            data_note="实时 · 新浪财经/东方财富",
+            version=1,
+            quote_seq=1,
+            intraday_points=points,
+            intraday_seq=2,
+        )
+        self.assertEqual(len(snapshot.accounts), 5)
+        self.assertEqual(len(snapshot.intraday_points), 2)
+        self.assertEqual(snapshot.intraday_seq, 2)
+        self.assertEqual(len(snapshot.recent_trades), min(12, sum(len(a.trades) for a in snapshot.accounts)))
+        returns = [account.return_pct for account in snapshot.accounts]
+        self.assertEqual(snapshot.leader_key, snapshot.accounts[returns.index(max(returns))].meta.key)
+        returns_5d = [account.return_5d_pct for account in snapshot.accounts]
+        self.assertEqual(
+            snapshot.leader_5d_key,
+            snapshot.accounts[returns_5d.index(max(returns_5d))].meta.key,
+        )
+        for account in snapshot.accounts:
+            self.assertIn(
+                account.attitude,
+                {"观望", "看多", "看跌", "准备买入", "准备卖出"},
+            )
+            self.assertTrue(all(op.trade_day == snapshot.current_trade_day for op in account.today_ops))
+        image = render_pet(snapshot, self.now.replace(microsecond=0) + timedelta(seconds=1))
+        self.assertEqual(image.size, (WINDOW_W, WINDOW_H))
+        self.assertIsNotNone(image.getcolors(maxcolors=1_000_000))
+        ball = render_ball(snapshot, self.now.replace(microsecond=0) + timedelta(seconds=1))
+        self.assertEqual(ball.size, (BALL_SIZE, BALL_SIZE))
+        key = tuple(int(BALL_KEY_COLOR[i : i + 2], 16) for i in (1, 3, 5))
+        self.assertEqual(ball.getpixel((0, 0)), key)
+        self.assertNotEqual(ball.getpixel((BALL_SIZE // 2, BALL_SIZE // 2)), key)
+        popup = render_strategy_panel(snapshot)
+        self.assertEqual(popup.size[0], STRATEGY_POPUP_W)
+        self.assertGreater(popup.size[1], 100)
+        self.assertIsNotNone(popup.getcolors(maxcolors=1_000_000))
+
+
+class MasterMemoryTest(unittest.TestCase):
+    @staticmethod
+    def _bars() -> list[Bar]:
+        start = datetime(2026, 12, 22, 9, 0)
+        return [
+            Bar(
+                start + timedelta(minutes=5 * index),
+                780.0 + index * 0.2,
+                780.4 + index * 0.2,
+                779.8 + index * 0.2,
+                780.1 + index * 0.2,
+            )
+            for index in range(7)
+        ]
+
+    def test_inception_is_persistent_and_strictly_forward(self) -> None:
+        cfg = load_config()
+        bars = self._bars()
+        inception_ts = datetime(2026, 12, 22, 9, 6)
+        engine = TradingEngine(
+            config=cfg,
+            bars=bars,
+            daily=[],
+            now=datetime(2026, 12, 22, 9, 41),
+            inception_ts=inception_ts,
+            inception_price=781.0,
+        )
+        self.assertEqual(engine.account_start_ts, inception_ts)
+        self.assertAlmostEqual(engine.start_price, 781.0)
+        self.assertTrue(all(trade.ts > inception_ts for account in engine.accounts.values() for trade in account.trades))
+        self.assertTrue(
+            all(
+                point.ts > inception_ts
+                for account in engine.accounts.values()
+                for point in account.equity_curve
+            )
+        )
+        self.assertGreater(engine.last_processed_ts, inception_ts)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            memory = MasterMemory(Path(tmp))
+            first = memory.bootstrap(ts=inception_ts, price=781.0, config=cfg)
+            second = memory.bootstrap(ts=datetime(2026, 12, 22, 10, 0), price=999.0, config=cfg)
+            self.assertEqual(first.ts, second.ts)
+            self.assertEqual(first.price, second.price)
+            self.assertTrue((Path(tmp) / "inception.json").exists())
+
+            memory.sync(engine, saved_at=datetime(2026, 12, 22, 9, 41))
+            daily = json.loads((Path(tmp) / "daily_returns.json").read_text(encoding="utf-8"))
+            self.assertEqual(daily["inception_ts"], inception_ts.isoformat())
+            self.assertEqual(len(daily["accounts"]), 5)
+            master = json.loads((Path(tmp) / "masters" / "hft.json").read_text(encoding="utf-8"))
+            self.assertEqual(master["key"], "hft")
+            self.assertEqual(master["inception"]["ts"], inception_ts.isoformat())
+            self.assertTrue(master["daily"])
+            self.assertTrue(master["daily"][0]["day"] == "2026-12-22")
+            self.assertIn("recent_decisions", master)
+
+    def test_archive_merge_keeps_older_bars(self) -> None:
+        bars = self._bars()
+        existing = bars[:4]
+        incoming = [
+            Bar(bars[3].ts, 1, 2, 0, 1.5),
+            bars[4],
+            bars[5],
+        ]
+        merged = GoldPetController._merge_bars(existing, incoming)
+        self.assertEqual(len(merged), 6)
+        self.assertEqual([bar.ts for bar in merged], sorted(bar.ts for bar in merged))
+        self.assertAlmostEqual(merged[3].close, 1.5)
+        self.assertEqual(merged[0].ts, existing[0].ts)
+
+    def test_today_return_uses_previous_day_equity(self) -> None:
+        cfg = load_config()
+        engine = TradingEngine(
+            config=cfg,
+            bars=self._bars(),
+            daily=[],
+            now=datetime(2026, 12, 22, 9, 41),
+            inception_ts=datetime(2026, 12, 22, 9, 6),
+            inception_price=781.0,
+        )
+        now = datetime(2026, 12, 23, 10, 0)
+        quote = Quote(
+            name="测试",
+            price=800.0,
+            open=0.0,
+            high=0.0,
+            low=0.0,
+            prev_settlement=0.0,
+            bid=0.0,
+            ask=0.0,
+            volume=0.0,
+            open_interest=0.0,
+            quote_time=now,
+            source="test",
+            fetched_at=now,
+        )
+        snapshot = make_snapshot(
+            engine=engine,
+            quote=quote,
+            config=cfg,
+            now=now,
+            loading=False,
+            error=None,
+            data_note="实时 · 新浪财经/东方财富",
+            version=1,
+            quote_seq=1,
+        )
+        for account in snapshot.accounts:
+            previous_close = account.equity_curve[-1].equity
+            self.assertAlmostEqual(
+                account.today_return_pct,
+                (account.equity / previous_close - 1.0) * 100.0,
+                places=6,
+            )
+            self.assertAlmostEqual(
+                account.today_profit_cny, account.equity - previous_close, places=6
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

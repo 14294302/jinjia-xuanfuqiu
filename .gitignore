@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Runtime logs and old ledger backups
+logs/
+data/backups/
+
+# Test artifacts
+tests/_intraday_data/
+tests/_rec_tmp/
+tests/tmp*/
+
+# Screenshots containing the full desktop or debug captures
+screenshots/*_full.png
+screenshots/ui_probe_*.png
+screenshots/smoke_*.png

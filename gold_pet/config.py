@@ -1,0 +1,71 @@
+from __future__ import annotations
+
+import copy
+import json
+from pathlib import Path
+from typing import Any
+
+BAR_MINUTES = 5
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "symbol": "AU0",
+    "quote_code": "nf_AU0",
+    "display_name": "沪金主连",
+    "unit": "元/克",
+    "history_days": 30,
+    "poll_quote_sec": 3,
+    "poll_bars_sec": 20,
+    "poll_daily_sec": 1800,
+    "max_buys_per_day": 2,
+    "entry_cooldown_minutes": 60,
+    "sell_fee_rate": 0.004,
+    "trade_grams": 1,
+    "max_position_g": 5,
+    "daily_trade_limit": 5,
+    "initial_cash_g": 5.0,
+    "initial_position_g": 0.0,
+}
+
+
+def project_root() -> Path:
+    """项目根目录（含 main.py 与 gold_pet/ 的那一层）。"""
+    return Path(__file__).resolve().parent.parent
+
+
+def load_config(path: Path | None = None) -> dict[str, Any]:
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
+    cfg_path = path or (project_root() / "config.json")
+    if cfg_path.exists():
+        try:
+            user_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(user_cfg, dict):
+                for key, value in user_cfg.items():
+                    if key in cfg:
+                        cfg[key] = value
+        except (OSError, ValueError):
+            pass
+    return cfg
+
+
+def cache_dir() -> Path:
+    path = project_root() / "data" / "cache"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def intraday_dir() -> Path:
+    path = project_root() / "data" / "intraday"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def masters_dir() -> Path:
+    path = project_root() / "data" / "masters"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def log_dir() -> Path:
+    path = project_root() / "logs"
+    path.mkdir(parents=True, exist_ok=True)
+    return path

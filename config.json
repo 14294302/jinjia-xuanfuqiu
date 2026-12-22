@@ -1,0 +1,18 @@
+{
+  "symbol": "AU0",
+  "quote_code": "nf_AU0",
+  "display_name": "沪金主连",
+  "unit": "元/克",
+  "history_days": 30,
+  "poll_quote_sec": 3,
+  "poll_bars_sec": 20,
+  "poll_daily_sec": 1800,
+  "max_buys_per_day": 2,
+  "entry_cooldown_minutes": 60,
+  "sell_fee_rate": 0.004,
+  "trade_grams": 1,
+  "max_position_g": 5,
+  "daily_trade_limit": 5,
+  "initial_cash_g": 5.0,
+  "initial_position_g": 0.0
+}

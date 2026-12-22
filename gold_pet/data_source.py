@@ -1,0 +1,337 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import requests
+
+from .models import Bar, DailyBar, Quote
+
+SINA_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+    "Referer": "https://finance.sina.com.cn",
+}
+EASTMONEY_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+    "Referer": "https://quote.eastmoney.com/",
+}
+
+
+class GoldDataError(RuntimeError):
+    pass
+
+
+def parse_quote_fields(
+    fields: list[str], *, symbol: str, fetched_at: datetime, source: str = "sina"
+) -> Quote:
+    if len(fields) < 18:
+        raise GoldDataError("新浪行情字段不足")
+    name = fields[0].strip() or "沪金主连"
+    try:
+        price = float(fields[8] or fields[6] or fields[7])
+        open_ = float(fields[2] or 0)
+        high = float(fields[3] or 0)
+        low = float(fields[4] or 0)
+        prev_settlement = float(fields[10] or 0)
+        bid = float(fields[6] or 0)
+        ask = float(fields[7] or 0)
+        open_interest = float(fields[13] or 0)
+        volume = float(fields[14] or 0)
+    except (TypeError, ValueError) as exc:
+        raise GoldDataError(f"新浪行情数值解析失败: {exc}") from exc
+    if price <= 0:
+        raise GoldDataError("新浪行情价格为空")
+    quote_date = fields[17].strip()
+    clock = fields[1].strip().zfill(6)
+    try:
+        quote_time = datetime.strptime(
+            f"{quote_date} {clock}", "%Y-%m-%d %H%M%S"
+        )
+    except ValueError:
+        quote_time = fetched_at
+    # 夜盘行情的日期字段可能是交易日而非自然日，按当前时间纠偏。
+    if quote_time > fetched_at + timedelta(minutes=10):
+        quote_time -= timedelta(days=1)
+    elif quote_time < fetched_at - timedelta(hours=15):
+        quote_time += timedelta(days=1)
+    return Quote(
+        name=name,
+        price=price,
+        open=open_,
+        high=high,
+        low=low,
+        prev_settlement=prev_settlement,
+        bid=bid,
+        ask=ask,
+        volume=volume,
+        open_interest=open_interest,
+        quote_time=quote_time,
+        source=source,
+        fetched_at=fetched_at,
+    )
+
+
+def parse_quote_text(text: str, *, symbol: str, now: datetime) -> Quote:
+    match = re.search(r'="([^"]*)"', text)
+    if not match or not match.group(1).strip():
+        raise GoldDataError("新浪行情返回为空")
+    fields = match.group(1).split(",")
+    return parse_quote_fields(fields, symbol=symbol, fetched_at=now)
+
+
+def parse_bar_payload(payload: list[dict[str, Any]], *, now: datetime) -> list[Bar]:
+    """只保留已经收盘的K线。接口把当前未收盘K线也按收盘时刻标在末尾。"""
+    cutoff = now - timedelta(seconds=30)
+    bars: dict[datetime, Bar] = {}
+    for row in payload:
+        try:
+            ts = datetime.strptime(str(row["d"]), "%Y-%m-%d %H:%M:%S")
+            bar = Bar(
+                ts=ts,
+                open=float(row["o"]),
+                high=float(row["h"]),
+                low=float(row["l"]),
+                close=float(row["c"]),
+                volume=float(row.get("v") or 0),
+                open_interest=float(row.get("p") or 0),
+            )
+        except (KeyError, TypeError, ValueError):
+            continue
+        if bar.close <= 0 or bar.high <= 0 or bar.low <= 0:
+            continue
+        bars[ts] = bar
+    ordered = [bars[key] for key in sorted(bars)]
+    # 当前未收盘K线不进入策略和净值，避免未来函数。
+    return [bar for bar in ordered if bar.ts <= cutoff]
+
+
+def parse_daily_payload(
+    payload: list[dict[str, Any]], *, keep_rows: int = 120
+) -> list[DailyBar]:
+    rows: dict[datetime, DailyBar] = {}
+    for row in payload:
+        try:
+            ts = datetime.strptime(str(row["d"])[:10], "%Y-%m-%d")
+            bar = DailyBar(
+                ts=ts,
+                open=float(row["o"]),
+                high=float(row["h"]),
+                low=float(row["l"]),
+                close=float(row["c"]),
+                volume=float(row.get("v") or 0),
+                open_interest=float(row.get("p") or 0),
+                settlement=float(row.get("s") or 0),
+            )
+        except (KeyError, TypeError, ValueError):
+            continue
+        if bar.close <= 0:
+            continue
+        rows[ts] = bar
+    ordered = [rows[key] for key in sorted(rows)]
+    return ordered[-keep_rows:]
+
+
+class GoldDataSource:
+    """新浪期货行情主源，东方财富实时报价回退，本地 JSON 缓存兜底。"""
+
+    def __init__(self, cache_dir: Path, symbol: str = "AU0", quote_code: str = "nf_AU0"):
+        self.cache_dir = Path(cache_dir)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.symbol = symbol
+        self.quote_code = quote_code
+        self.session = requests.Session()
+
+    # ---------- network ----------
+    def _get(self, url: str, *, headers: dict[str, str], timeout: tuple[float, float] = (5, 15)) -> requests.Response:
+        last_error: Exception | None = None
+        for attempt in range(2):
+            try:
+                response = self.session.get(url, headers=headers, timeout=timeout)
+                response.raise_for_status()
+                return response
+            except requests.RequestException as exc:  # noqa: PERF203
+                last_error = exc
+                if attempt == 0:
+                    continue
+        raise GoldDataError(f"网络请求失败: {last_error}")
+
+    def fetch_quote(self) -> Quote:
+        now = datetime.now()
+        errors: list[str] = []
+        try:
+            url = f"https://hq.sinajs.cn/list={self.quote_code}"
+            response = self._get(url, headers=SINA_HEADERS, timeout=(4, 8))
+            text = response.content.decode("gb18030", errors="replace")
+            return parse_quote_text(text, symbol=self.symbol, now=now)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"新浪: {exc}")
+        try:
+            quote = self._fetch_eastmoney_quote(now=now)
+            return quote
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"东方财富: {exc}")
+        raise GoldDataError("；".join(errors))
+
+    def _fetch_eastmoney_quote(self, *, now: datetime) -> Quote:
+        url = (
+            "https://push2.eastmoney.com/api/qt/stock/get?"
+            "secid=113.aum&fields=f43,f44,f45,f46,f47,f48,f57,f58,f59,f60,f86"
+        )
+        response = self._get(url, headers=EASTMONEY_HEADERS, timeout=(4, 8))
+        payload = response.json()
+        data = payload.get("data")
+        if not isinstance(data, dict) or data.get("f43") in (None, "-"):
+            raise GoldDataError("东方财富返回为空")
+        scale = float(10 ** int(data.get("f59") or 2))
+        price = float(data["f43"]) / scale
+        if price <= 0:
+            raise GoldDataError("东方财富价格为空")
+        stamp = data.get("f86")
+        if stamp:
+            quote_time = datetime.fromtimestamp(int(stamp))
+        else:
+            quote_time = now
+        if quote_time > now + timedelta(minutes=10):
+            quote_time -= timedelta(days=1)
+        return Quote(
+            name=str(data.get("f58") or "沪金主连"),
+            price=price,
+            open=float(data.get("f46") or 0) / scale,
+            high=float(data.get("f44") or 0) / scale,
+            low=float(data.get("f45") or 0) / scale,
+            prev_settlement=float(data.get("f60") or 0) / scale,
+            bid=0.0,
+            ask=0.0,
+            volume=float(data.get("f47") or 0),
+            open_interest=0.0,
+            quote_time=quote_time,
+            source="eastmoney",
+            fetched_at=now,
+        )
+
+    def fetch_bars(self, interval: int = 5) -> list[Bar]:
+        now = datetime.now()
+        url = (
+            "https://stock2.finance.sina.com.cn/futures/api/jsonp.php/"
+            "var%20t=/InnerFuturesNewService.getFewMinLine?"
+            f"symbol={self.symbol}&type={interval}"
+        )
+        response = self._get(url, headers=SINA_HEADERS, timeout=(5, 20))
+        text = response.content.decode("gb18030", errors="replace")
+        match = re.search(r"var\s+t\s*=\s*\((.*)\)\s*;?", text, re.S)
+        if not match:
+            raise GoldDataError("新浪K线返回格式异常")
+        try:
+            payload = json.loads(match.group(1))
+        except json.JSONDecodeError as exc:
+            raise GoldDataError(f"新浪K线JSON解析失败: {exc}") from exc
+        bars = parse_bar_payload(payload, now=now)
+        if not bars:
+            raise GoldDataError("新浪K线为空")
+        return bars
+
+    def fetch_daily(self) -> list[DailyBar]:
+        url = (
+            "https://stock2.finance.sina.com.cn/futures/api/jsonp.php/"
+            "var%20t=/InnerFuturesNewService.getDailyKLine?"
+            f"symbol={self.symbol}"
+        )
+        response = self._get(url, headers=SINA_HEADERS, timeout=(5, 20))
+        text = response.content.decode("gb18030", errors="replace")
+        match = re.search(r"var\s+t\s*=\s*\((.*)\)\s*;?", text, re.S)
+        if not match:
+            raise GoldDataError("新浪日线返回格式异常")
+        try:
+            payload = json.loads(match.group(1))
+        except json.JSONDecodeError as exc:
+            raise GoldDataError(f"新浪日线JSON解析失败: {exc}") from exc
+        rows = parse_daily_payload(payload)
+        if not rows:
+            raise GoldDataError("新浪日线为空")
+        return rows
+
+    # ---------- cache ----------
+    def _cache_path(self, kind: str) -> Path:
+        return self.cache_dir / f"{kind}_{self.symbol}.json"
+
+    def _write_cache(self, kind: str, data: Any) -> None:
+        path = self._cache_path(kind)
+        tmp = path.with_suffix(".tmp")
+        payload = {
+            "fetched_at": datetime.now().isoformat(),
+            "source": "sina",
+            "data": data,
+        }
+        try:
+            tmp.write_text(
+                json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                encoding="utf-8",
+            )
+            os.replace(tmp, path)
+        except OSError:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _read_cache(self, kind: str) -> tuple[Any, datetime, str] | None:
+        path = self._cache_path(kind)
+        if not path.exists():
+            return None
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            data = payload["data"]
+            fetched_at = datetime.fromisoformat(payload["fetched_at"])
+            source = str(payload.get("source", "sina"))
+            return data, fetched_at, source
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+    # quote
+    def save_quote_cache(self, quote: Quote) -> None:
+        self._write_cache("quote", quote.to_dict())
+
+    def load_quote_cache(self) -> tuple[Quote, datetime] | None:
+        cached = self._read_cache("quote")
+        if not cached:
+            return None
+        data, fetched_at, _ = cached
+        try:
+            quote = Quote.from_dict(data)
+        except (KeyError, TypeError, ValueError):
+            return None
+        return quote, fetched_at
+
+    # bars
+    def save_bars_cache(self, bars: list[Bar], interval: int = 5) -> None:
+        self._write_cache(f"bars{interval}", [bar.to_dict() for bar in bars])
+
+    def load_bars_cache(self, interval: int = 5) -> tuple[list[Bar], datetime] | None:
+        cached = self._read_cache(f"bars{interval}")
+        if not cached:
+            return None
+        data, fetched_at, _ = cached
+        try:
+            bars = sorted((Bar.from_dict(row) for row in data), key=lambda bar: bar.ts)
+        except (KeyError, TypeError, ValueError):
+            return None
+        return bars, fetched_at
+
+    # daily
+    def save_daily_cache(self, bars: list[DailyBar]) -> None:
+        self._write_cache("daily", [bar.to_dict() for bar in bars])
+
+    def load_daily_cache(self) -> tuple[list[DailyBar], datetime] | None:
+        cached = self._read_cache("daily")
+        if not cached:
+            return None
+        data, fetched_at, _ = cached
+        try:
+            bars = sorted((DailyBar.from_dict(row) for row in data), key=lambda bar: bar.ts)
+        except (KeyError, TypeError, ValueError):
+            return None
+        return bars, fetched_at
