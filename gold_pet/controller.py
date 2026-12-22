@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import BAR_MINUTES, cache_dir, intraday_dir, masters_dir
-from .data_source import GoldDataSource
+from .data_source import GoldDataSource, data_source_from_config
 from .engine import EngineError, TradingEngine
 from .intraday import IntradayRecorder
 from .masters import Inception, MasterMemory
@@ -23,16 +23,7 @@ class GoldPetController:
 
     def __init__(self, config: dict[str, Any], *, data_source: GoldDataSource | None = None):
         self.config = config
-        self.data_source = data_source or GoldDataSource(
-            cache_dir(),
-            symbol=config["symbol"],
-            quote_code=config["quote_code"],
-            quote_mode=str(config.get("realtime_source", "au0")),
-            spot_code=str(config.get("spot_quote_code", "hf_XAU")),
-            fx_code=str(config.get("fx_quote_code", "USDCNY")),
-            spot_name=str(config.get("spot_display_name", "伦敦金现折算")),
-            conversion=float(config.get("xau_cny_conversion", 0.03215)),
-        )
+        self.data_source = data_source or data_source_from_config(config, cache_dir())
         self._lock = threading.RLock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -415,6 +406,8 @@ class GoldPetController:
             return "实时 · 部分数据延迟"
         if self._quote is not None and self._quote.source == "sina_xau_cny":
             return "24h · 伦敦金现折算 · 新浪财经"
+        if self._quote is not None and self._quote.source == "jd_zheshang":
+            return "24h · 浙商银行积存金 · 京东金融"
         return "实时 · 新浪财经/东方财富"
 
     def _combined_error(self) -> str | None:

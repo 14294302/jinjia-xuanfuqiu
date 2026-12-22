@@ -19,6 +19,8 @@ from gold_pet.data_source import (  # noqa: E402
     parse_daily_payload,
     parse_quote_fields,
     parse_spot_quote_text,
+    parse_zheshang_kline_payload,
+    parse_zheshang_quote_payload,
 )
 from gold_pet.engine import TradingEngine  # noqa: E402
 from gold_pet.intraday import IntradayRecorder  # noqa: E402
@@ -117,6 +119,36 @@ class MarketTimeTest(unittest.TestCase):
         self.assertTrue(window_open)
         self.assertTrue(can_trade)
         self.assertIn("交易时段", status)
+
+
+    def test_continuous_status_keeps_24h_label(self) -> None:
+        status, live, window_open, can_trade = trading_status(
+            datetime(2026, 12, 22, 16, 10),
+            datetime(2026, 12, 22, 16, 9, 30),
+            continuous=True,
+        )
+        self.assertTrue(live)
+        self.assertTrue(window_open)
+        self.assertTrue(can_trade)
+        self.assertEqual(status, "交易中 · 24h")
+        status, live, window_open, can_trade = trading_status(
+            datetime(2026, 12, 22, 15, 30),
+            datetime(2026, 12, 22, 15, 29, 30),
+            continuous=True,
+        )
+        self.assertTrue(live)
+        self.assertTrue(window_open)
+        self.assertTrue(can_trade)
+        self.assertEqual(status, "交易中 · 24h")
+        status, live, window_open, can_trade = trading_status(
+            datetime(2026, 12, 22, 18, 0),
+            datetime(2026, 12, 22, 17, 59, 30),
+            continuous=True,
+        )
+        self.assertTrue(live)
+        self.assertFalse(window_open)
+        self.assertFalse(can_trade)
+        self.assertEqual(status, "仅查看 · 24h")
 
 
 class IntradayRecorderTest(unittest.TestCase):
@@ -238,6 +270,79 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(quote.quote_time, datetime(2026, 12, 22, 15, 47, 0))
         self.assertEqual(quote.name, "伦敦金现折算")
         self.assertEqual(quote.source, "sina_xau_cny")
+
+    def test_zheshang_quote_payload(self) -> None:
+        now = datetime(2026, 12, 22, 16, 10, 0)
+        payload = {
+            "resultCode": 0,
+            "resultData": {
+                "code": "0000",
+                "data": {
+                    "name": "浙商银行积存金",
+                    "lastPrice": 776.81,
+                    "openPrice": 784.91,
+                    "highPrice": 785.51,
+                    "lowPrice": 776.26,
+                    "preClose": 784.95,
+                    "tradeVol": 1,
+                    "tradeDateTime": {
+                        "year": 2026,
+                        "monthValue": 12,
+                        "dayOfMonth": 22,
+                        "hour": 16,
+                        "minute": 6,
+                        "second": 6,
+                    },
+                },
+            },
+        }
+        quote = parse_zheshang_quote_payload(payload, now=now)
+        self.assertAlmostEqual(quote.price, 776.81)
+        self.assertAlmostEqual(quote.prev_settlement, 784.95)
+        self.assertAlmostEqual(quote.high, 785.51)
+        self.assertAlmostEqual(quote.low, 776.26)
+        self.assertEqual(quote.quote_time, datetime(2026, 12, 22, 16, 6, 6))
+        self.assertEqual(quote.name, "浙商银行积存金")
+        self.assertEqual(quote.source, "jd_zheshang")
+        self.assertLess(quote.change_pct, 0)
+
+    def test_zheshang_kline_payload(self) -> None:
+        payload = {
+            "resultCode": 0,
+            "resultData": {
+                "code": "00000000",
+                "data": {
+                    "dots": [
+                        {
+                            "tradeDateTime": "2026-12-22T16:00:00",
+                            "openPrice": 777.34,
+                            "highPrice": 777.89,
+                            "lowPrice": 777.19,
+                            "closePrice": 777.66,
+                            "preClose": 777.35,
+                            "tradeVol": 1,
+                        },
+                        {
+                            "tradeDateTime": "2026-12-22T16:05:00",
+                            "openPrice": 777.61,
+                            "highPrice": 777.70,
+                            "lowPrice": 776.40,
+                            "closePrice": 776.49,
+                            "preClose": 777.66,
+                            "tradeVol": 0,
+                        },
+                    ]
+                },
+            },
+        }
+        now = datetime(2026, 12, 22, 16, 10, 0)
+        bars = parse_zheshang_kline_payload(payload, now=now)
+        self.assertEqual(len(bars), 2)
+        self.assertEqual(bars[0].ts, datetime(2026, 12, 22, 16, 0))
+        self.assertAlmostEqual(bars[1].close, 776.49)
+        daily = parse_zheshang_kline_payload(payload, now=now, daily=True)
+        self.assertEqual([bar.day.isoformat() for bar in daily], ["2026-12-22"])
+        self.assertAlmostEqual(daily[0].settlement, 777.66)
 
     def test_forming_bar_is_excluded(self) -> None:
         payload = [

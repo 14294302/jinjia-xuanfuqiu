@@ -21,6 +21,14 @@ EASTMONEY_HEADERS = {
 }
 SPOT_SOURCE = "sina_xau_cny"
 SPOT_DEFAULT_NAME = "伦敦金现折算"
+JD_SOURCE = "jd_zheshang"
+JD_QUOTE_URL = "https://api.jdjygold.com/gw2/generic/produTools/h5/m/getGoldPrice"
+JD_KLINE_URL = "https://api.jdjygold.com/gw2/generic/hj/h5/m/getKlineAndIndicators"
+JD_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+    "Referer": "https://m.jdjygold.com/",
+    "Origin": "https://m.jdjygold.com",
+}
 _SPOT_ASSIGNMENT = re.compile(r'var\s+hq_str_([A-Za-z0-9_]+)\s*=\s*"([^"]*)"')
 
 
@@ -163,6 +171,139 @@ def parse_spot_quote_text(
     )
 
 
+def _jd_number(value: Any, *, fallback: float = 0.0) -> float:
+    if value is None or value == "":
+        return fallback
+    try:
+        return float(value)
+    except (TypeError, ValueError) as exc:
+        raise GoldDataError(f"京东浙商金价数值解析失败: {value!r}") from exc
+
+
+def _jd_datetime(value: Any, *, now: datetime) -> datetime:
+    if isinstance(value, dict):
+        try:
+            return datetime(
+                int(value["year"]),
+                int(value["monthValue"]),
+                int(value["dayOfMonth"]),
+                int(value["hour"]),
+                int(value["minute"]),
+                int(value["second"]),
+            )
+        except (KeyError, TypeError, ValueError):
+            return now
+    if isinstance(value, str) and value.strip():
+        try:
+            return datetime.fromisoformat(value.strip().replace("Z", "+00:00")).replace(
+                tzinfo=None
+            )
+        except ValueError:
+            return now
+    return now
+
+
+def parse_zheshang_quote_payload(
+    payload: dict[str, Any], *, now: datetime, fallback_name: str = "浙商银行积存金"
+) -> Quote:
+    """解析京东金融公开的浙商银行积存金实时报价（24 小时口径）。"""
+    if payload.get("resultCode") not in (0, "0"):
+        raise GoldDataError(str(payload.get("resultMsg") or "浙商积存金报价返回异常"))
+    result = payload.get("resultData")
+    if not isinstance(result, dict) or result.get("code") not in ("0000", "00000000"):
+        raise GoldDataError(str((result or {}).get("resultMsg") or "浙商积存金报价返回为空"))
+    data = result.get("data")
+    if not isinstance(data, dict):
+        raise GoldDataError("浙商积存金报价数据为空")
+    price = _jd_number(data.get("lastPrice"))
+    if price <= 0:
+        raise GoldDataError("浙商积存金价格为空")
+    high = _jd_number(data.get("highPrice"), fallback=price)
+    low = _jd_number(data.get("lowPrice"), fallback=price)
+    previous = _jd_number(data.get("preClose"), fallback=price)
+    quote_time = _jd_datetime(data.get("tradeDateTime"), now=now)
+    if quote_time > now + timedelta(minutes=10):
+        quote_time -= timedelta(days=1)
+    return Quote(
+        name=str(data.get("name") or fallback_name),
+        price=price,
+        open=_jd_number(data.get("openPrice")),
+        high=max(high, price),
+        low=min(low, price) if low > 0 else price,
+        prev_settlement=previous if previous > 0 else price,
+        bid=0.0,
+        ask=0.0,
+        volume=_jd_number(data.get("tradeVol")),
+        open_interest=0.0,
+        quote_time=quote_time,
+        source=JD_SOURCE,
+        fetched_at=now,
+    )
+
+
+def parse_zheshang_kline_payload(
+    payload: dict[str, Any],
+    *,
+    now: datetime,
+    daily: bool = False,
+    cutoff_seconds: int = 30,
+) -> list[Bar] | list[DailyBar]:
+    """解析京东金融浙商积存金 5 分钟/日线 OHLC。"""
+    if payload.get("resultCode") not in (0, "0"):
+        raise GoldDataError(str(payload.get("resultMsg") or "浙商积存金K线返回异常"))
+    result = payload.get("resultData")
+    if not isinstance(result, dict) or result.get("code") not in ("0000", "00000000"):
+        raise GoldDataError(str((result or {}).get("resultMsg") or "浙商积存金K线返回为空"))
+    data = result.get("data")
+    dots = data.get("dots") if isinstance(data, dict) else None
+    if not isinstance(dots, list):
+        raise GoldDataError("浙商积存金K线格式异常")
+    cutoff = now - timedelta(seconds=cutoff_seconds)
+    rows: dict[datetime, Bar | DailyBar] = {}
+    for dot in dots:
+        if not isinstance(dot, dict):
+            continue
+        try:
+            ts = datetime.fromisoformat(str(dot["tradeDateTime"]).replace("Z", "+00:00")).replace(
+                tzinfo=None
+            )
+        except (KeyError, TypeError, ValueError):
+            continue
+        if ts > now:
+            continue
+        if not daily and ts > cutoff:
+            continue
+        open_ = _jd_number(dot.get("openPrice"))
+        high = _jd_number(dot.get("highPrice"))
+        low = _jd_number(dot.get("lowPrice"))
+        close = _jd_number(dot.get("closePrice"))
+        if min(open_, high, low, close) <= 0:
+            continue
+        if daily:
+            ts = ts.replace(hour=0, minute=0, second=0, microsecond=0)
+            rows[ts] = DailyBar(
+                ts=ts,
+                open=open_,
+                high=high,
+                low=low,
+                close=close,
+                volume=_jd_number(dot.get("tradeVol")),
+                open_interest=0.0,
+                settlement=_jd_number(dot.get("preClose")),
+            )
+        else:
+            rows[ts] = Bar(
+                ts=ts,
+                open=open_,
+                high=high,
+                low=low,
+                close=close,
+                volume=_jd_number(dot.get("tradeVol")),
+                open_interest=0.0,
+            )
+    return [rows[key] for key in sorted(rows)]
+
+
 def parse_bar_payload(payload: list[dict[str, Any]], *, now: datetime) -> list[Bar]:
     """只保留已经收盘的K线。接口把当前未收盘K线也按收盘时刻标在末尾。"""
     cutoff = now - timedelta(seconds=30)
@@ -229,8 +370,10 @@ class GoldDataSource:
         fx_code: str = "USDCNY",
         spot_name: str = SPOT_DEFAULT_NAME,
         conversion: float = 0.03215,
+        product_sku: str = "1961543816",
+        gold_code: str = "CZB-JCJ",
     ):
-        if quote_mode not in ("au0", "xau_cny"):
+        if quote_mode not in ("au0", "xau_cny", "jd_zheshang"):
             raise ValueError(f"不支持的实时报价模式: {quote_mode}")
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -241,6 +384,10 @@ class GoldDataSource:
         self.fx_code = fx_code
         self.spot_name = spot_name
         self.conversion = conversion
+        self.product_sku = str(product_sku)
+        self.gold_code = gold_code
+        self._bars_history_loaded = False
+        self._daily_history_loaded = False
         self.session = requests.Session()
 
     # ---------- network ----------
@@ -257,8 +404,72 @@ class GoldDataSource:
                     continue
         raise GoldDataError(f"网络请求失败: {last_error}")
 
+    def _post_json(
+        self,
+        url: str,
+        payload: dict[str, Any],
+        *,
+        headers: dict[str, str],
+        timeout: tuple[float, float] = (5, 15),
+    ) -> dict[str, Any]:
+        last_error: Exception | None = None
+        for attempt in range(2):
+            try:
+                response = self.session.post(
+                    url, json=payload, headers=headers, timeout=timeout
+                )
+                response.raise_for_status()
+                data = response.json()
+                if not isinstance(data, dict):
+                    raise GoldDataError("行情接口返回非JSON对象")
+                return data
+            except (requests.RequestException, ValueError) as exc:  # noqa: PERF203
+                last_error = exc
+                if attempt == 0:
+                    continue
+        raise GoldDataError(f"网络请求失败: {last_error}")
+
+    def _fetch_zheshang_quote(self, *, now: datetime) -> Quote:
+        url = f"{JD_QUOTE_URL}?goldCode={self.gold_code}"
+        response = self._get(url, headers=JD_HEADERS, timeout=(4, 8))
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise GoldDataError(f"浙商积存金报价JSON解析失败: {exc}") from exc
+        return parse_zheshang_quote_payload(payload, now=now)
+
+    def _fetch_zheshang_kline(
+        self, *, now: datetime, daily: bool
+    ) -> list[Bar] | list[DailyBar]:
+        history_flag = self._daily_history_loaded if daily else self._bars_history_loaded
+        limit = 500 if daily else 3000
+        if history_flag:
+            limit = 60 if daily else 300
+        payload = self._post_json(
+            JD_KLINE_URL,
+            {
+                "productSku": self.product_sku,
+                "kType": "day" if daily else "m5",
+                "withHistory": True,
+                "barCount": limit,
+                "indicators": [],
+            },
+            headers=JD_HEADERS,
+            timeout=(5, 20),
+        )
+        rows = parse_zheshang_kline_payload(payload, now=now, daily=daily)
+        if not rows:
+            raise GoldDataError("浙商积存金K线为空")
+        if daily:
+            self._daily_history_loaded = True
+        else:
+            self._bars_history_loaded = True
+        return rows
+
     def fetch_quote(self) -> Quote:
         now = datetime.now()
+        if self.quote_mode == "jd_zheshang":
+            return self._fetch_zheshang_quote(now=now)
         if self.quote_mode == "xau_cny":
             return self._fetch_spot_quote(now=now)
         errors: list[str] = []
@@ -328,6 +539,8 @@ class GoldDataSource:
 
     def fetch_bars(self, interval: int = 5) -> list[Bar]:
         now = datetime.now()
+        if self.quote_mode == "jd_zheshang":
+            return self._fetch_zheshang_kline(now=now, daily=False)  # type: ignore[return-value]
         url = (
             "https://stock2.finance.sina.com.cn/futures/api/jsonp.php/"
             "var%20t=/InnerFuturesNewService.getFewMinLine?"
@@ -348,6 +561,8 @@ class GoldDataSource:
         return bars
 
     def fetch_daily(self) -> list[DailyBar]:
+        if self.quote_mode == "jd_zheshang":
+            return self._fetch_zheshang_kline(now=datetime.now(), daily=True)  # type: ignore[return-value]
         url = (
             "https://stock2.finance.sina.com.cn/futures/api/jsonp.php/"
             "var%20t=/InnerFuturesNewService.getDailyKLine?"
@@ -376,7 +591,7 @@ class GoldDataSource:
         tmp = path.with_suffix(".tmp")
         payload = {
             "fetched_at": datetime.now().isoformat(),
-            "source": "sina",
+            "source": "jd_zheshang" if self.quote_mode == "jd_zheshang" else "sina",
             "data": data,
         }
         try:
@@ -448,3 +663,19 @@ class GoldDataSource:
         except (KeyError, TypeError, ValueError):
             return None
         return bars, fetched_at
+
+
+def data_source_from_config(config: dict[str, Any], cache_path: Path) -> GoldDataSource:
+    """按 config.json 构造行情源，控制器、重建工具和探测脚本共用。"""
+    return GoldDataSource(
+        cache_path,
+        symbol=str(config.get("symbol", "AU0")),
+        quote_code=str(config.get("quote_code", "nf_AU0")),
+        quote_mode=str(config.get("realtime_source", "au0")),
+        spot_code=str(config.get("spot_quote_code", "hf_XAU")),
+        fx_code=str(config.get("fx_quote_code", "USDCNY")),
+        spot_name=str(config.get("spot_display_name", SPOT_DEFAULT_NAME)),
+        conversion=float(config.get("xau_cny_conversion", 0.03215)),
+        product_sku=str(config.get("product_sku", "1961543816")),
+        gold_code=str(config.get("gold_code", "CZB-JCJ")),
+    )

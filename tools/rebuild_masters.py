@@ -20,7 +20,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from gold_pet.config import cache_dir, load_config, masters_dir  # noqa: E402
-from gold_pet.data_source import GoldDataSource  # noqa: E402
+from gold_pet.data_source import data_source_from_config  # noqa: E402
 from gold_pet.engine import TradingEngine  # noqa: E402
 from gold_pet.masters import MasterMemory, _atomic_write_json  # noqa: E402
 
@@ -66,13 +66,21 @@ def main() -> int:
 
     config = load_config()
     start = datetime.fromisoformat(args.start.replace(" ", "T")).replace(microsecond=0)
-    data_source = GoldDataSource(cache_dir())
+    data_source = data_source_from_config(config, cache_dir())
     cached_bars = data_source.load_bars_cache(5)
     cached_daily = data_source.load_daily_cache()
     if not cached_bars or not cached_bars[0]:
-        raise SystemExit("本地没有 5 分钟 K 线归档，无法重建。")
-    bars = cached_bars[0]
-    daily = cached_daily[0] if cached_daily else []
+        print("本地没有 5 分钟 K 线归档，先从行情源下载……")
+        bars = data_source.fetch_bars(5)
+        data_source.save_bars_cache(bars, 5)
+    else:
+        bars = cached_bars[0]
+    if not cached_daily or not cached_daily[0]:
+        print("本地没有日线归档，先从行情源下载……")
+        daily = data_source.fetch_daily()
+        data_source.save_daily_cache(daily)
+    else:
+        daily = cached_daily[0]
     first_bar = next((bar for bar in bars if bar.ts > start), None)
     if first_bar is None:
         raise SystemExit(f"归档中没有晚于 {start} 的 5 分钟 K 线。")

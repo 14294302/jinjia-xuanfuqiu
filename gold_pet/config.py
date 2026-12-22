@@ -8,14 +8,16 @@ from typing import Any
 BAR_MINUTES = 5
 
 DEFAULT_CONFIG: dict[str, Any] = {
-    "symbol": "AU0",
+    "symbol": "CZB",
     "quote_code": "nf_AU0",
-    "realtime_source": "xau_cny",
+    "realtime_source": "jd_zheshang",
     "spot_quote_code": "hf_XAU",
     "fx_quote_code": "USDCNY",
     "spot_display_name": "伦敦金现折算",
     "xau_cny_conversion": 0.03215,
-    "display_name": "沪金主连",
+    "product_sku": "1961543816",
+    "gold_code": "CZB-JCJ",
+    "display_name": "浙商银行积存金",
     "unit": "元/克",
     "history_days": 30,
     "poll_quote_sec": 3,

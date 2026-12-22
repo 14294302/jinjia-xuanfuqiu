@@ -1,6 +1,42 @@
-# 金宝 · 黄金日内助手 v1.6.0（2026-12-22）
+# 金宝 · 黄金日内助手 v1.7.0（2026-12-22）
 
-## 当前运行状态
+## v1.7.0：改用浙商银行积存金（2026-12-22 16:12）
+
+### 结论
+
+- 现价、5 分钟K线、日线和模拟成交全部改用 **浙商银行积存金（CZB-JCJ）**，不再混用沪金 AU0 或伦敦金现；数据源切换后不再出现工作日 15:00 后停价或 XAU/AU0 基差跳变。历史 K 线实测缺口只有周末：周六 02:30 → 周一 09:05。
+- 支付宝里买的是同一只银行积存金产品，但支付宝内部行情接口没有公开文档、需要应用登录态；本次使用京东金融对外公开的浙商积存金接口，不携带登录态。京东与支付宝是同一银行产品的两个代销渠道，价格可能因渠道买卖参考价或刷新时刻有细微差异。
+- 旧账本完整备份到 `data/backups/masters_before_20261222_160812`。五位大师已按浙商数据从原起点 **2026-12-14 09:00、起点价 804.84、初始权益 4024.20** 重放，成交和收益因此改变。
+- 起点时间和起点价保留用户原要求，没有改动；804.84 是原 AU0 起点价，浙商首根 09:05 K 线收盘 805.05、开盘 802.00，首根处有约 0.2 元的口径差，后续策略全部使用浙商数据。
+
+### 接口与验证
+
+- 实时报价：`GET https://api.jdjygold.com/gw2/generic/produTools/h5/m/getGoldPrice?goldCode=CZB-JCJ`，取 `resultData.data.lastPrice/openPrice/highPrice/lowPrice/preClose/tradeDateTime/name`。
+- 产品信息：`POST https://api.jdjygold.com/gw2/generic/CfGoldWeb/h5/m/cfQueryGoldProductInfo`，`productSku=1961543816`，返回 `goldPriceQuoteTimePeriodList` 为 `00:00:00–23:59:59`；但 3000 根 K 线里周六 02:30 到周一 09:05 没有数据，实际银行周末休市。
+- K线：`POST https://api.jdjygold.com/gw2/generic/hj/h5/m/getKlineAndIndicators`，JSON body：
+  `{"productSku":"1961543816","kType":"m5","withHistory":true,"barCount":3000,"indicators":[]}`。
+  `dots` 含 `tradeDateTime/openPrice/highPrice/lowPrice/closePrice/tradeVol/preClose`；16:09 实测 3000 根，覆盖 2026-12-07 16:15 至 2026-12-22 16:05；日线 `kType=day`、`barCount=500` 可回到 2025-04-01。`barCount` 最大 3000；`endTime` 参数实测被忽略。旧的 `cfGetQuotesPriceKLine` 对浙商返回空，`getTimeSharingInfo5Day` 只有 5 日，改用 `getKlineAndIndicators` 后解决历史窗口问题。
+- 启动后缓存：`quote_CZB.json` 的 `source=jd_zheshang`；`bars5_CZB.json` 3000 根，`source=jd_zheshang`；`daily_CZB.json` 500 根。16:10 实测报价 776.3（高 785.51、低 776.22），5 秒内持续变化。
+- 应用 16:09 重启后状态：`data_note=24h · 浙商银行积存金 · 京东金融`；界面状态芯片 `交易中 · 24h`，冒烟截图确认。
+- 25 项单元测试通过。
+
+### 重放结果
+
+- 旧账本（AU0 口径）：HFT 6 笔 / 权益 4007.96；技术指标 6 笔 / 4006.82；K线形态 8 笔 / 4002.73；趋势突破 6 笔 / 3939.48；网格 4 笔 / 4011.95。
+- 新账本（浙商K线）：HFT 8 笔 / 4015.84；技术指标 10 笔 / 4012.72；K线形态 24 笔 / 3982.90；趋势突破 8 笔 / 3974.51；网格 6 笔 / 4020.22。实际处理到 2026-12-22 16:05。
+- 16:09 启动验证时应用 PID 46896，主窗口标题“金宝 · 一级金价悬浮球”；后续重启后 PID 会变化。
+
+### 代码变更
+
+- `config.json` / `config.py`：`symbol=CZB`、`realtime_source=jd_zheshang`，新增 `product_sku`、`gold_code`；`display_name` 改为浙商银行积存金。旧 AU0/XAU 字段保留为历史模式。
+- `data_source.py`：新增京东浙商报价与K线解析、`jd_zheshang` 模式、首次全量/后续增量拉取、`data_source_from_config` 工厂；缓存仍按 symbol 分文件，AU0 旧缓存保留。
+- `controller.py`：统一用工厂构造行情源；数据说明加“24h · 浙商银行积存金 · 京东金融”；浙商模式下允许用当日 5 分钟K线回补金价曲线。
+- `market.py` / `state.py`：浙商报价源使用 24h 状态，交易时段仍受用户设定的 08:30–12:00、13:30–17:30 限制。
+- `dashboard.py`：价格卡来源显示“24h · 京东金融”，成交量/持仓量按报价类产品显示 `--`；规则页更新为浙商统一口径。
+- `tools/rebuild_masters.py`：按 config 选择行情源；缓存缺失时自动拉取；仍先备份旧账本再写新账本。
+- `tests/test_core.py`：新增浙商报价、K线解析和 24h 状态测试；`tests/ui_probe.py` 改用配置工厂。
+
+## v1.6.0 历史状态（已被上面替换）
 
 - 账本起点已按用户要求改为 **2026-12-14 09:00（上周一开盘）**，起点价 804.84，初始权益 4024.20；五位大师从上周一盘前开始用归档 K 线重放，之后持续向前。
 - 旧账本完整备份在 `data/backups/masters_before_20261222_142933`，没有删除。

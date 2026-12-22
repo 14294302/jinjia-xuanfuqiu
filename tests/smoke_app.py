@@ -58,6 +58,9 @@ def main() -> None:
                 print("waiting", snapshot.loading, snapshot.data_note, snapshot.error)
                 app.root.after(800, next_step)
         elif stage == 1:
+            if snapshot.loading or snapshot.data_note.startswith("缓存"):
+                app.root.after(500, next_step)
+                return
             app.dashboard._select_tab("overview")
             app.root.update()
             capture("smoke_overview")

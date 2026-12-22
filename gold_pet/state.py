@@ -147,7 +147,9 @@ def make_snapshot(
     valuation_price = quote.price if quote and quote.price > 0 else engine.bars[-1].close
     current_day = now.date()
     status_text, market_live, window_open, can_trade = trading_status(
-        now, quote.quote_time if quote else None
+        now,
+        quote.quote_time if quote else None,
+        continuous=bool(quote and quote.source == "jd_zheshang"),
     )
     accounts: list[AccountView] = []
     all_trades: list[Trade] = []

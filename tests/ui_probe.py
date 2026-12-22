@@ -13,7 +13,7 @@ from PIL import ImageGrab  # noqa: E402
 
 from gold_pet.config import load_config, cache_dir  # noqa: E402
 from gold_pet.dashboard import Dashboard  # noqa: E402
-from gold_pet.data_source import GoldDataSource  # noqa: E402
+from gold_pet.data_source import data_source_from_config  # noqa: E402
 from gold_pet.engine import TradingEngine  # noqa: E402
 from gold_pet.pet_window import FloatingBall  # noqa: E402
 from gold_pet.state import make_snapshot  # noqa: E402
@@ -26,7 +26,7 @@ class FakeController:
 
 def main() -> None:
     cfg = load_config()
-    ds = GoldDataSource(cache_dir())
+    ds = data_source_from_config(cfg, cache_dir())
     bars, _ = ds.load_bars_cache()
     daily, _ = ds.load_daily_cache()
     quote, _ = ds.load_quote_cache()

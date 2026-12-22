@@ -64,19 +64,22 @@ def quote_is_fresh(now: datetime, quote_time: datetime | None, max_age: int = 18
 
 
 def trading_status(
-    now: datetime, quote_time: datetime | None
+    now: datetime, quote_time: datetime | None, *, continuous: bool = False
 ) -> tuple[str, bool, bool, bool]:
     """返回 (状态文字, 行情是否实时, 是否在用户交易时段, 是否允许成交)。"""
     session = session_name(now)
     fresh = quote_is_fresh(now, quote_time)
-    market_live = session is not None and fresh
+    market_live = fresh if continuous else session is not None and fresh
     window_open = in_trading_window(now)
     # 是否可交易由用户设定的时段决定；行情源是否正在报价单独用 market_live 表示。
     can_trade = window_open
     if can_trade:
-        text = f"交易中 · {session}" if market_live else "交易时段"
+        if continuous:
+            text = "交易中 · 24h" if fresh else "交易时段"
+        else:
+            text = f"交易中 · {session}" if market_live else "交易时段"
     elif market_live:
-        text = f"仅查看 · {session}"
+        text = "仅查看 · 24h" if continuous else f"仅查看 · {session}"
     else:
         text = "休市"
     return text, market_live, window_open, can_trade
