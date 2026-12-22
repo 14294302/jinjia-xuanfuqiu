@@ -103,7 +103,7 @@ class TradingEngine:
         self.initial_cash = self.initial_cash_g * self.start_price
         self.last_processed_ts: datetime | None = None
         self.last_processed_index: int | None = None
-        self.features = Features.build(self.bars)
+        self.features = Features.build(self.bars, daily=self.daily)
 
         self.accounts: dict[str, StrategyState] = {}
         for meta in STRATEGY_METAS:
@@ -113,6 +113,8 @@ class TradingEngine:
                 position=self.initial_position_g,
                 avg_cost=self.start_price if self.initial_position_g > 0 else 0.0,
                 initial_capital=self.initial_capital,
+                position_opened_ts=self.account_start_ts if self.initial_position_g else None,
+                position_high=self.start_price if self.initial_position_g else 0.0,
             )
         for index in range(self.start_index, len(self.bars)):
             self._process_bar_index(index)
@@ -145,7 +147,7 @@ class TradingEngine:
         self.bars.extend(fresh)
         self.bars.sort(key=lambda bar: bar.ts)
         self.start_index = self._find_start_index(strict=self.inception_ts is not None)
-        self.features = Features.build(self.bars)
+        self.features = Features.build(self.bars, daily=self.daily)
         update = BarUpdate(new_bars=len(fresh))
         for bar in fresh:
             if not self._is_tradeable_ts(bar.ts):
@@ -169,6 +171,7 @@ class TradingEngine:
         for bar in daily:
             merged[bar.day] = bar
         self.daily = [merged[key] for key in sorted(merged)]
+        self.features = Features.build(self.bars, daily=self.daily)
 
     def _index_of(self, ts: datetime) -> int | None:
         lo, hi = 0, len(self.bars) - 1
@@ -192,6 +195,10 @@ class TradingEngine:
         trade_day = trade_day_for(bar.ts)
         price = bar.close
         for key, account in self.accounts.items():
+            if account.position > 0:
+                if account.position_high <= 0:
+                    account.position_high = account.avg_cost or price
+                account.position_high = max(account.position_high, price)
             trades_today = [t for t in account.trades if t.trade_day == trade_day]
             ctx = StrategyContext(
                 features=self.features,
@@ -206,6 +213,8 @@ class TradingEngine:
                 order_grams=self.order_grams,
                 max_position_g=self.max_position_g,
                 trades_today=trades_today,
+                position_opened_ts=account.position_opened_ts,
+                position_high=account.position_high,
             )
             decision = evaluate_strategy(key, ctx)
             self._apply_decision(account, bar, trade_day, decision)
@@ -296,6 +305,11 @@ class TradingEngine:
                     )
                     account.cash -= cost
                     account.position = new_position
+                    if old_position == 0:
+                        account.position_opened_ts = bar.ts
+                        account.position_high = price
+                    else:
+                        account.position_high = max(account.position_high, price)
                 else:
                     notional = price * grams
                     fee = notional * self.fee_rate
@@ -306,6 +320,8 @@ class TradingEngine:
                     account.total_fees += fee
                     if account.position == 0:
                         account.avg_cost = 0.0
+                        account.position_opened_ts = None
+                        account.position_high = 0.0
                 account.daily_counts[trade_day] = count + 1
                 total_return = account.total_return_pct(price)
                 trade = Trade(

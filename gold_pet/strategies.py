@@ -1,48 +1,51 @@
 from __future__ import annotations
 
+from bisect import bisect_left
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, timedelta
+from math import sqrt
 from typing import Any
 
 from .models import Bar, DailyBar, StrategyMeta, Trade
 
-# 五个备选流派，各自独立模拟账户、独立统计人民币盈亏。
+# 五个流派，各自独立模拟账户、独立统计人民币盈亏。
 STRATEGY_METAS: list[StrategyMeta] = [
     StrategyMeta(
-        key="hft",
-        name="高频短线派",
-        school="高频交易",
-        description="EMA4/12 金叉死叉做短差，默认 2–3g，先算清 0.40% 卖出费",
+        key="grid",
+        name="网格波段派",
+        school="网格波段",
+        description="昨结算价为轴，跌 0.80% 按 1/2/3/2/2g 买一格，成本反弹 1.00% 止盈",
         rule=(
-            "5分钟高频短线：EMA4 上穿 EMA12、EMA12>EMA24>EMA72、RSI7<68 且 ATR14≥0.14% 时"
-            "买入 2–3g（EMA72 抬升时 3g）；持仓浮盈达到 0.80% 或 EMA4 下穿 EMA12 时卖出，"
-            "单次最多 3g。"
+            "以昨结算价为轴，价格每下移 0.80% 按 1/2/3/2/2g 买入（每日最多 5 笔，持仓不超过 10g）；"
+            "持仓均价反弹 1.00%（覆盖 0.40% 卖出费后净约 +0.60%）按 1–3g 分批卖出止盈。"
         ),
-        color="#C09378",
+        color="#A38CB5",
     ),
     StrategyMeta(
-        key="tech",
-        name="技术指标派",
-        school="技术指标",
-        description="MACD 金叉 + 零轴上方 + 均线趋势 + RSI 过滤",
+        key="oversold",
+        name="极端超跌派",
+        school="均值回归",
+        description="布林下轨 + RSI 超卖 + 24 小时均价偏离，专抓急跌错杀",
         rule=(
-            "MACD(12,26,9) 柱由负转正、DIF>0、EMA24>EMA72、RSI14<60 且 ATR14≥0.12% 时"
-            "买入 2–3g（ATR≥0.15% 时 3g）；MACD 柱转负或 RSI14≥78 时卖出，单次最多 3g。"
+            "5分钟均值回归：收盘跌破布林下轨(20,2.0)、RSI14<30、价格较近24小时均价低 0.80% 以上时"
+            "买入 2–3g（RSI14<25或偏离≤-1.00%时买 3g）；持仓时价格再低于持仓均价 0.40% 且仍超卖，"
+            "可加仓 2–3g；收盘站上布林中轨且浮盈≥0.80% 时卖出 1–3g；"
+            "持仓满 3 个交易日仍未盈利且跌破 48 根前低时止损 1–3g。"
         ),
-        color="#8AA2B8",
+        color="#C47D7D",
     ),
     StrategyMeta(
-        key="candle",
-        name="K线形态派",
-        school="K线形态",
-        description="吞没、锤子、射击之星、实体与三连形态",
+        key="resonance",
+        name="趋势共振派",
+        school="多周期共振",
+        description="日线定方向，5分钟回踩 EMA72 低吸，1.2% 后启动移动止盈",
         rule=(
-            "识别看涨吞没/锤子线/阳线实体/三连阳，以及看跌吞没/射击之星/阴线实体/三连阴；"
-            "看涨需 DIF>0、站上 EMA24/EMA72 且 RSI14 在 40–53（反转还须<50），"
-            "看跌需跌破 EMA24 且 RSI14 在 34–60（反转还须>50）；ATR14≥0.14% 才允许交易；"
-            "买入 2–3g，卖出最多 3g。"
+            "日线趋势向上（当前价在20日均线上方、日线MACD柱不为负）时，"
+            "5分钟回踩 EMA72 附近企稳，或 RSI14 回到 40–50 后拐头向上，买入 2–3g；"
+            "浮盈达到 1.20% 后启动 0.40% 移动止盈，从持仓最高收盘价回撤 0.40% 时卖出 1–3g；"
+            "日线趋势不成立时不开新仓。"
         ),
-        color="#B99B64",
+        color="#6F9BA6",
     ),
     StrategyMeta(
         key="breakout",
@@ -56,15 +59,16 @@ STRATEGY_METAS: list[StrategyMeta] = [
         color="#8CA995",
     ),
     StrategyMeta(
-        key="grid",
-        name="网格波段派",
-        school="网格波段",
-        description="昨结算价为轴，跌 0.80% 按 1/2/3/2/2g 买一格，成本反弹 1.00% 止盈",
+        key="hft",
+        name="高频短线派",
+        school="高频交易",
+        description="EMA4/12 日内快进快出，3g 强信号 + 1g 弱信号试探",
         rule=(
-            "以昨结算价为轴，价格每下移 0.80% 按 1/2/3/2/2g 买入（每日最多 5 笔，持仓不超过 10g）；"
-            "持仓均价反弹 1.00%（覆盖 0.40% 卖出费后净约 +0.60%）按 1–3g 分批卖出止盈。"
+            "5分钟日内短线：EMA4 上穿 EMA12、EMA12>EMA24>EMA72、RSI7<68 且 ATR14≥0.10% 时"
+            "买入 1–3g（ATR≥0.14% 且 EMA72 抬升时 3g，否则 1g）；"
+            "浮盈达到 0.80% 或 EMA4 下穿 EMA12 时卖出，单次最多 3g；17:20 前清仓不留隔夜。"
         ),
-        color="#A38CB5",
+        color="#C09378",
     ),
 ]
 STRATEGY_BY_KEY: dict[str, StrategyMeta] = {meta.key: meta for meta in STRATEGY_METAS}
@@ -91,6 +95,7 @@ class Features:
     ema24: list[float]
     ema48: list[float]
     ema72: list[float]
+    ema200: list[float]
     rsi7: list[float | None]
     rsi14: list[float | None]
     macd_dif: list[float]
@@ -102,9 +107,17 @@ class Features:
     donchian_low: list[float | None]
     prev_donchian_high: list[float | None]
     prev_donchian_low: list[float | None]
+    bb_upper: list[float | None]
+    bb_mid: list[float | None]
+    bb_lower: list[float | None]
+    mean24: list[float | None]
+    daily_ma20: list[float | None]
+    daily_macd_hist: list[float | None]
+    daily_ma20_up: list[bool]
+    daily_macd_up: list[bool]
 
     @classmethod
-    def build(cls, bars: list[Bar]) -> "Features":
+    def build(cls, bars: list[Bar], daily: list[DailyBar] | None = None) -> "Features":
         highs = [bar.high for bar in bars]
         lows = [bar.low for bar in bars]
         closes = [bar.close for bar in bars]
@@ -115,6 +128,7 @@ class Features:
         ema24 = _ema(closes, 24)
         ema48 = _ema(closes, 48)
         ema72 = _ema(closes, 72)
+        ema200 = _ema(closes, 200)
         rsi7 = _rsi(closes, 7)
         rsi14 = _rsi(closes, 14)
         dif, dea, hist = _macd(closes)
@@ -123,6 +137,11 @@ class Features:
             (atr / closes[i] * 100.0) if atr is not None and closes[i] > 0 else 0.0
             for i, atr in enumerate(atr14)
         ]
+        bb_upper, bb_mid, bb_lower = _bollinger(closes, 20, 2.0)
+        mean24 = _rolling_mean(closes, 288)
+        daily_ma20, daily_macd_hist, daily_ma20_up, daily_macd_up = _daily_bias(
+            bars, daily or []
+        )
 
         window = 48
         donchian_high: list[float | None] = [None] * n
@@ -142,6 +161,7 @@ class Features:
             ema24=ema24,
             ema48=ema48,
             ema72=ema72,
+            ema200=ema200,
             rsi7=rsi7,
             rsi14=rsi14,
             macd_dif=dif,
@@ -153,6 +173,14 @@ class Features:
             donchian_low=donchian_low,
             prev_donchian_high=prev_high,
             prev_donchian_low=prev_low,
+            bb_upper=bb_upper,
+            bb_mid=bb_mid,
+            bb_lower=bb_lower,
+            mean24=mean24,
+            daily_ma20=daily_ma20,
+            daily_macd_hist=daily_macd_hist,
+            daily_ma20_up=daily_ma20_up,
+            daily_macd_up=daily_macd_up,
         )
 
 
@@ -170,19 +198,21 @@ class StrategyContext:
     order_grams: tuple[int, ...]
     max_position_g: int
     trades_today: list[Trade]
+    position_opened_ts: datetime | None
+    position_high: float
 
 
 def evaluate_strategy(key: str, ctx: StrategyContext) -> StrategyDecision:
-    if key == "hft":
-        return _hft(ctx)
-    if key == "tech":
-        return _tech(ctx)
-    if key == "candle":
-        return _candle(ctx)
-    if key == "breakout":
-        return _breakout(ctx)
     if key == "grid":
         return _grid(ctx)
+    if key == "oversold":
+        return _oversold(ctx)
+    if key == "resonance":
+        return _resonance(ctx)
+    if key == "breakout":
+        return _breakout(ctx)
+    if key == "hft":
+        return _hft(ctx)
     raise KeyError(f"未知流派: {key}")
 
 
@@ -217,6 +247,138 @@ def _sell_size(ctx: StrategyContext, wanted: int = 3) -> int:
     return max(choices, default=0)
 
 
+def _holding_trade_days(ctx: StrategyContext) -> int:
+    """按工作日计算持仓经过的交易日数；周末不计入。"""
+    if ctx.position_opened_ts is None:
+        return 0
+    current = ctx.position_opened_ts.date()
+    if ctx.trade_day <= current:
+        return 0
+    days = 0
+    while current < ctx.trade_day:
+        current += timedelta(days=1)
+        if current.weekday() < 5:
+            days += 1
+    return days
+
+
+def _oversold(ctx: StrategyContext) -> StrategyDecision:
+    f = ctx.features
+    i = ctx.index
+    if i < 20:
+        return _hold("等待布林带和24小时均价")
+    bar = f.bars[i]
+    close = bar.close
+    bb_lower = f.bb_lower[i]
+    bb_mid = f.bb_mid[i]
+    rsi = f.rsi14[i]
+    mean24 = f.mean24[i]
+
+    if ctx.position > 0 and ctx.avg_cost > 0:
+        if (
+            bb_mid is not None
+            and close > bb_mid
+            and close >= ctx.avg_cost * 1.008
+        ):
+            grams = _sell_size(ctx)
+            return _sell(
+                f"站上布林中轨 {bb_mid:.2f}，浮盈≥0.80%，均值回归止盈 {grams}g",
+                grams,
+            )
+        hold_days = _holding_trade_days(ctx)
+        low48 = f.donchian_low[i]
+        if (
+            hold_days >= 3
+            and close < ctx.avg_cost * 1.004
+            and low48 is not None
+            and close < low48
+        ):
+            grams = _sell_size(ctx)
+            return _sell(
+                f"持仓 {hold_days} 个交易日仍未盈利且跌破48根前低 {low48:.2f}，"
+                f"时间止损 {grams}g",
+                grams,
+            )
+
+    if bb_lower is None or rsi is None or mean24 is None or mean24 <= 0:
+        return _hold("等待布林下轨、RSI14 和24小时均价")
+    deviation = (close / mean24 - 1.0) * 100.0
+    if not (close < bb_lower and rsi < 30 and deviation <= -0.8):
+        return _hold(
+            f"未达超跌：现价 {close:.2f}，布林下轨 {bb_lower:.2f}，"
+            f"RSI14={rsi:.1f}，较24h均价 {deviation:+.2f}%"
+        )
+    if ctx.position > 0 and close > ctx.avg_cost * 0.996:
+        return _hold(
+            f"超跌条件仍在，但现价未比持仓均价低 0.40%"
+            f"（均价 {ctx.avg_cost:.2f}），不追加"
+        )
+    wanted = 3 if (rsi < 25 or deviation <= -1.0) else 2
+    grams = _buy_size(ctx, wanted)
+    if grams <= 0:
+        return _hold("出现超跌，但仓位已满或现金不足")
+    return _buy(
+        f"跌破布林下轨 {bb_lower:.2f}，RSI14={rsi:.1f}，较24h均价 {deviation:+.2f}%，"
+        f"极端超跌买入 {grams}g",
+        grams,
+    )
+
+
+def _resonance(ctx: StrategyContext) -> StrategyDecision:
+    f = ctx.features
+    i = ctx.index
+    if i < 200:
+        return _hold("等待200根5分钟K线和日线趋势")
+    bar = f.bars[i]
+    close = bar.close
+    high_since_entry = max(ctx.position_high, ctx.avg_cost)
+
+    if ctx.position > 0 and ctx.avg_cost > 0:
+        trailing_active = high_since_entry >= ctx.avg_cost * 1.012
+        if trailing_active and close <= high_since_entry * (1.0 - 0.004):
+            grams = _sell_size(ctx)
+            return _sell(
+                f"浮盈曾达1.20%后回撤0.40%（最高 {high_since_entry:.2f}，"
+                f"现价 {close:.2f}），移动止盈 {grams}g",
+                grams,
+            )
+        return _hold(
+            f"持有中；最高 {high_since_entry:.2f}，"
+            f"{'已启动' if trailing_active else '未启动'} 0.40% 移动止盈"
+        )
+
+    if not f.daily_ma20_up[i] or not f.daily_macd_up[i]:
+        return _hold("日线趋势不成立：价格未站上20日均线或日线MACD柱为负，空仓等待")
+    ema72 = f.ema72[i]
+    prev_close = f.bars[i - 1].close
+    low = bar.low
+    rsi = f.rsi14[i]
+    prev_rsi = f.rsi14[i - 1]
+    near_ema72 = low <= ema72 * 1.004 and close > ema72
+    stabilized = close > bar.open and close > prev_close
+    rsi_turn = (
+        rsi is not None
+        and prev_rsi is not None
+        and 40.0 <= rsi <= 50.0
+        and rsi > prev_rsi
+        and close > ema72
+    )
+    if not ((near_ema72 and stabilized) or rsi_turn):
+        return _hold(
+            f"日线向上，等待回踩EMA72企稳或RSI14拐头；"
+            f"现价 {close:.2f}，EMA72 {ema72:.2f}"
+        )
+    wanted = 3 if rsi_turn and f.daily_macd_hist[i] is not None and f.daily_macd_hist[i] > 0 else 2
+    grams = _buy_size(ctx, wanted)
+    if grams <= 0:
+        return _hold("共振买点出现，但仓位已满或现金不足")
+    return _buy(
+        f"日线趋势向上（MA20上方、MACD柱非负），5分钟回踩EMA72企稳/RSI拐头，"
+        f"买入 {grams}g",
+        grams,
+    )
+
+
 def _hft(ctx: StrategyContext) -> StrategyDecision:
     f = ctx.features
     i = ctx.index
@@ -224,8 +386,11 @@ def _hft(ctx: StrategyContext) -> StrategyDecision:
         return _hold("等待足够K线")
     fee = max(0.0, ctx.fee_rate)
     target_pct = 0.008  # 0.8%，覆盖 0.4% 费后约 +0.4%
-    min_atr = 0.14  # ATR14 百分比阈值，单位是百分数
+    min_atr = 0.10  # ATR14 百分比阈值，单位是百分数
     bar = f.bars[i]
+    if ctx.position > 0 and bar.ts.hour * 60 + bar.ts.minute >= 17 * 60 + 20:
+        grams = _sell_size(ctx)
+        return _sell(f"17:20 尾盘清仓，不留隔夜，卖出 {grams}g", grams)
     if (
         ctx.position > 0
         and ctx.avg_cost > 0
@@ -242,6 +407,8 @@ def _hft(ctx: StrategyContext) -> StrategyDecision:
     crossed_down = f.ema4[i - 1] >= f.ema12[i - 1] and f.ema4[i] < f.ema12[i]
     if crossed_down and ctx.position > 0:
         return _sell(f"EMA4 下穿 EMA12，短线离场 {_sell_size(ctx)}g", _sell_size(ctx))
+    if ctx.position > 0:
+        return _hold("持仓中，等待止盈、死叉或17:20清仓，不叠加仓位")
 
     atr_pct = f.atr14_pct[i]
     if atr_pct < min_atr:
@@ -256,9 +423,7 @@ def _hft(ctx: StrategyContext) -> StrategyDecision:
             return _hold("EMA4 金叉，但 EMA24 仍在 EMA72 下方，逆势不做多")
         if rsi7 is not None and rsi7 >= 68:
             return _hold(f"EMA4 金叉，但 RSI7={rsi7:.1f} 偏高，不追")
-        wanted = 2
-        if f.ema72[i] > f.ema72[i - 6]:
-            wanted = 3
+        wanted = 3 if atr_pct >= 0.14 and f.ema72[i] > f.ema72[i - 6] else 1
         grams = _buy_size(ctx, wanted)
         if grams <= 0:
             return _hold("出现金叉，但仓位已满或现金不足")
@@ -618,3 +783,72 @@ def _atr(
         running += tr[i] - tr[i - period]
         out[i] = running / period
     return out
+
+
+def _bollinger(
+    values: list[float], period: int = 20, mult: float = 2.0
+) -> tuple[list[float | None], list[float | None], list[float | None]]:
+    n = len(values)
+    upper: list[float | None] = [None] * n
+    mid: list[float | None] = [None] * n
+    lower: list[float | None] = [None] * n
+    if n < period:
+        return upper, mid, lower
+    for i in range(period - 1, n):
+        window = values[i - period + 1 : i + 1]
+        mean = sum(window) / period
+        variance = sum((value - mean) ** 2 for value in window) / period
+        deviation = sqrt(variance)
+        upper[i] = mean + mult * deviation
+        mid[i] = mean
+        lower[i] = mean - mult * deviation
+    return upper, mid, lower
+
+
+def _rolling_mean(values: list[float], window: int) -> list[float | None]:
+    n = len(values)
+    out: list[float | None] = [None] * n
+    if n < window:
+        return out
+    running = sum(values[:window])
+    out[window - 1] = running / window
+    for i in range(window, n):
+        running += values[i] - values[i - window]
+        out[i] = running / window
+    return out
+
+
+def _daily_bias(
+    bars: list[Bar], daily: list[DailyBar]
+) -> tuple[
+    list[float | None],
+    list[float | None],
+    list[bool],
+    list[bool],
+]:
+    """把每个5分钟bar映射到“之前已收盘日线”的MA20和MACD柱，避免未来函数。"""
+    n = len(bars)
+    ma20_values: list[float | None] = [None] * n
+    macd_values: list[float | None] = [None] * n
+    ma20_up: list[bool] = [False] * n
+    macd_up: list[bool] = [False] * n
+    if not daily:
+        return ma20_values, macd_values, ma20_up, macd_up
+
+    ordered = sorted(daily, key=lambda item: item.day)
+    days = [item.day for item in ordered]
+    closes = [item.close for item in ordered]
+    ma20_series = _ema(closes, 20)
+    dif, _dea, hist = _macd(closes)
+    for i, bar in enumerate(bars):
+        daily_index = bisect_left(days, bar.ts.date()) - 1
+        if daily_index < 0:
+            continue
+        ma20 = ma20_series[daily_index]
+        macd_hist = hist[daily_index]
+        ma20_values[i] = ma20
+        macd_values[i] = macd_hist
+        # 日线收盘和当前价都站上20日均线，避免开盘瞬间冲上均线就追入。
+        ma20_up[i] = ma20 > 0 and closes[daily_index] > ma20 and bar.close > ma20
+        macd_up[i] = macd_hist >= 0
+    return ma20_values, macd_values, ma20_up, macd_up

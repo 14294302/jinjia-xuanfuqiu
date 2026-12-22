@@ -15,6 +15,7 @@ from gold_pet.config import cache_dir, load_config  # noqa: E402
 from gold_pet.controller import GoldPetController  # noqa: E402
 from gold_pet.data_source import (  # noqa: E402
     GoldDataSource,
+    data_source_from_config,
     parse_bar_payload,
     parse_daily_payload,
     parse_quote_fields,
@@ -44,6 +45,7 @@ from gold_pet.pet_render import (  # noqa: E402
     render_strategy_panel,
 )
 from gold_pet.state import _account_attitude, make_snapshot  # noqa: E402
+from gold_pet.strategies import STRATEGY_METAS  # noqa: E402
 
 
 class MarketTimeTest(unittest.TestCase):
@@ -373,7 +375,7 @@ class ParseTest(unittest.TestCase):
 
 
 def _load_history() -> tuple[object, list, list, object]:
-    ds = GoldDataSource(cache_dir())
+    ds = data_source_from_config(load_config(), cache_dir())
     cached_bars = ds.load_bars_cache(5)
     cached_daily = ds.load_daily_cache()
     cached_quote = ds.load_quote_cache()
@@ -394,6 +396,38 @@ class EngineTest(unittest.TestCase):
         cls.ds, cls.bars, cls.daily, cls.quote = _load_history()
         cls.now = cls.bars[-1].ts + timedelta(minutes=1)
         cls.engine = TradingEngine(config=cls.cfg, bars=cls.bars, daily=cls.daily, now=cls.now)
+
+    def test_new_strategy_roster(self) -> None:
+        self.assertEqual(
+            [meta.key for meta in STRATEGY_METAS],
+            ["grid", "oversold", "resonance", "breakout", "hft"],
+        )
+        self.assertEqual(
+            [meta.name for meta in STRATEGY_METAS],
+            ["网格波段派", "极端超跌派", "趋势共振派", "趋势突破派", "高频短线派"],
+        )
+
+    def test_new_feature_columns(self) -> None:
+        features = self.engine.features
+        self.assertIsNotNone(features.bb_lower[-1])
+        self.assertIsNotNone(features.bb_mid[-1])
+        self.assertIsNotNone(features.mean24[-1])
+        self.assertIsNotNone(features.daily_ma20[-1])
+        self.assertIsNotNone(features.daily_macd_hist[-1])
+        self.assertIsInstance(features.daily_ma20_up[-1], bool)
+        self.assertIsInstance(features.daily_macd_up[-1], bool)
+
+    def test_hft_is_not_gutted_to_single_trade(self) -> None:
+        hft = self.engine.accounts["hft"]
+        sells = [trade for trade in hft.trades if trade.side == "SELL"]
+        self.assertGreaterEqual(
+            len(sells),
+            2,
+            "高频短线派至少要有两个卖出回合，不能退化成单笔低频策略",
+        )
+        buy_days = {trade.trade_day for trade in hft.trades if trade.side == "BUY"}
+        for sell in sells:
+            self.assertIn(sell.trade_day, buy_days, "HFT 必须日内平仓")
 
     def test_five_independent_accounts(self) -> None:
         self.assertEqual(len(self.engine.accounts), 5)

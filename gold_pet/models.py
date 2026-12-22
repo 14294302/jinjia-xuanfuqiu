@@ -267,6 +267,8 @@ class StrategyState:
     last_signal: Signal | None = None
     daily_counts: dict[date, int] = field(default_factory=dict)
     last_processed_ts: datetime | None = None
+    position_opened_ts: datetime | None = None
+    position_high: float = 0.0
     _next_trade_id: int = 1
 
     def mark_equity(self, price: float) -> float:
