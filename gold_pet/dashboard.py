@@ -532,18 +532,7 @@ class Dashboard(tk.Toplevel):
             padx=5,
             pady=1,
         ).grid(row=0, column=1, sticky="w", padx=(6, 0))
-        leader_badge = tk.Label(
-            header,
-            text="5日第一",
-            bg=GOLD_SOFT,
-            fg=GOLD,
-            font=tk_font(8, "bold"),
-            padx=5,
-            pady=1,
-        )
-        leader_badge.grid(row=0, column=2, sticky="w", padx=(5, 0))
-        leader_badge.grid_remove()
-        today_label = tk.Label(header, text="--/-- 笔", bg=PANEL, fg=MUTED, font=tk_font(8))
+        today_label = tk.Label(header, text="买-- 卖--", bg=PANEL, fg=MUTED, font=tk_font(8))
         today_label.grid(row=0, column=4, sticky="e")
 
         return_row = tk.Frame(body, bg=PANEL)
@@ -596,9 +585,23 @@ class Dashboard(tk.Toplevel):
             wraplength=310,
         )
         metrics_label.grid(row=2, column=0, sticky="ew", pady=(7, 2))
-        tk.Label(body, text="今日操作", bg=PANEL, fg=MUTED, font=tk_font(8)).grid(
-            row=3, column=0, sticky="w", pady=(5, 0)
+        ops_header = tk.Frame(body, bg=PANEL)
+        ops_header.grid(row=3, column=0, sticky="ew", pady=(5, 0))
+        ops_header.grid_columnconfigure(0, weight=1)
+        tk.Label(ops_header, text="今日操作", bg=PANEL, fg=MUTED, font=tk_font(8)).grid(
+            row=0, column=0, sticky="w"
         )
+        leader_badge = tk.Label(
+            ops_header,
+            text="5日第一",
+            bg=GOLD_SOFT,
+            fg=GOLD,
+            font=tk_font(8, "bold"),
+            padx=5,
+            pady=1,
+        )
+        leader_badge.grid(row=0, column=1, sticky="e")
+        leader_badge.grid_remove()
         ops_text = tk.Text(
             body,
             height=2,
@@ -1064,8 +1067,9 @@ class Dashboard(tk.Toplevel):
             label.configure(text=values.get(key, "--"))
 
     def _refresh_cards(self, snapshot: AppSnapshot) -> None:
-        limit = int(snapshot.config.get("daily_trade_limit", 5))
-        max_position = int(snapshot.config.get("max_position_g", 5))
+        max_buys = int(snapshot.config.get("max_buys_per_day", 5))
+        max_sells = int(snapshot.config.get("max_sells_per_day", 5))
+        max_position = int(snapshot.config.get("max_position_g", 10))
         for meta in STRATEGY_METAS:
             card = self.cards[meta.key]
             account = snapshot.account(meta.key)
@@ -1074,7 +1078,7 @@ class Dashboard(tk.Toplevel):
                 card["pnl"].configure(text="--", fg=NEUTRAL)
                 card["return5"].configure(text="近5日 --", fg=NEUTRAL)
                 card["today_return"].configure(text="今日 --", fg=NEUTRAL)
-                card["today"].configure(text="--/-- 笔")
+                card["today"].configure(text="买-- 卖--")
                 card["metrics"].configure(text="持仓 --/--g · 现金 -- · 均价 --")
                 card["ops"].configure(state="normal")
                 card["ops"].delete("1.0", "end")
@@ -1094,7 +1098,11 @@ class Dashboard(tk.Toplevel):
                 text=f"今日 {fmt_pct(account.today_return_pct)}",
                 fg=pnl_color(account.today_return_pct),
             )
-            card["today"].configure(text=f"{account.today_trades}/{limit} 笔")
+            buys_today = sum(1 for trade in account.today_ops if trade.side == "BUY")
+            sells_today = sum(1 for trade in account.today_ops if trade.side == "SELL")
+            card["today"].configure(
+                text=f"买{buys_today}/{max_buys} 卖{sells_today}/{max_sells}"
+            )
             avg_cost = fmt_price(account.avg_cost) if account.position > 0 else "—"
             card["metrics"].configure(
                 text=(
@@ -1110,7 +1118,7 @@ class Dashboard(tk.Toplevel):
                     side = "买" if trade.side == "BUY" else "卖"
                     ops_widget.insert(
                         "end",
-                        f"{trade.ts.strftime('%H:%M')} {side} {trade.price:.2f}",
+                        f"{trade.ts.strftime('%H:%M')} {side} {trade.grams}g @{trade.price:.2f}",
                         "buy" if trade.side == "BUY" else "sell",
                     )
                     if index < len(account.today_ops) - 1:
@@ -1143,7 +1151,7 @@ class Dashboard(tk.Toplevel):
             label.configure(text=account.attitude, bg=bg, fg=fg)
 
     def _refresh_info_card(self, snapshot: AppSnapshot) -> None:
-        max_position = int(snapshot.config.get("max_position_g", 5))
+        max_position = int(snapshot.config.get("max_position_g", 10))
         self.bench_tag_label.configure(text=f"买入并持有 {max_position}g")
         if not snapshot.accounts:
             self.bench_return_label.configure(text="--", fg=NEUTRAL)
@@ -1411,7 +1419,7 @@ class Dashboard(tk.Toplevel):
         if first_curve:
             last_price = first_curve[-1].price
             names.append("买入持有5g")
-            profits.append((last_price - snapshot.start_price) * int(snapshot.config.get("max_position_g", 5)))
+            profits.append((last_price - snapshot.start_price) * int(snapshot.config.get("max_position_g", 10)))
             colors.append("#93A4BA")
         positions = list(range(len(names)))
         bars = ax2.bar(positions, profits, width=0.58, color=colors, alpha=0.92)
@@ -1476,7 +1484,8 @@ class Dashboard(tk.Toplevel):
         if not snapshot.accounts:
             self.trade_summary_label.configure(text="等待历史行情…")
             return
-        limit = int(snapshot.config.get("daily_trade_limit", 5))
+        max_buys = int(snapshot.config.get("max_buys_per_day", 5))
+        max_sells = int(snapshot.config.get("max_sells_per_day", 5))
         accounts = list(snapshot.accounts)
         if selected != "全部大师":
             accounts = [account for account in accounts if account.meta.name == selected]
@@ -1487,17 +1496,19 @@ class Dashboard(tk.Toplevel):
             summary = (
                 f"5派独立核算：合计盈亏 {fmt_money(total_profit, signed=True)}（仅作参考）"
                 f" · 成交 {total_trades} 笔 · 手续费 {fmt_money(total_fees)}"
-                f" · 每位大师每日最多 {limit} 笔"
+                f" · 每位大师每日买入/卖出各最多 {max_buys}/{max_sells} 笔"
             )
         else:
             account = accounts[0] if accounts else None
             if account is None:
                 summary = f"{selected}：暂无数据"
             else:
+                buys_today = sum(1 for trade in account.today_ops if trade.side == "BUY")
+                sells_today = sum(1 for trade in account.today_ops if trade.side == "SELL")
                 summary = (
                     f"{account.meta.name}：累计盈亏 {fmt_money(account.profit_cny, signed=True)}"
                     f" · 收益率 {fmt_pct(account.return_pct)} · 成交 {account.trades_count} 笔"
-                    f" · 今日 {account.today_trades}/{limit} 笔"
+                    f" · 今日买 {buys_today}/{max_buys} 卖 {sells_today}/{max_sells}"
                     f" · 手续费 {fmt_money(account.total_fees)}"
                 )
         self.trade_summary_label.configure(text=summary)
@@ -1579,7 +1590,7 @@ class Dashboard(tk.Toplevel):
                     f"· 记忆起点：{fmt_datetime(snapshot.start_ts)}，"
                     f"起点价 {fmt_price(snapshot.start_price)} 元/克；"
                     f"{'当前运行至 ' + fmt_datetime(snapshot.end_ts) if snapshot.end_ts > snapshot.start_ts else '等待首根5分钟K线'}。\n"
-                    f"· 初始账户：现金 {float(cfg.get('initial_cash_g', 5)):g}g × 起点价 = "
+                    f"· 初始账户：现金 {float(cfg.get('initial_cash_g', 10)):g}g × 起点价 = "
                     f"{fmt_money(snapshot.initial_capital)}；初始持仓 "
                     f"{float(cfg.get('initial_position_g', 0)):g}g；"
                     f"初始权益 {fmt_money(snapshot.initial_capital)}。\n"
@@ -1594,15 +1605,14 @@ class Dashboard(tk.Toplevel):
         lines.append(
             (
                 "body",
-                f"· 成交模型：以 5 分钟K线收盘价模拟成交；单笔 {cfg.get('trade_grams', 1)}g；"
-                f"持仓上限 {cfg.get('max_position_g', 5)}g；每位大师每个交易日最多 "
-                f"{cfg.get('daily_trade_limit', 5)} 笔；不计滑点。\n"
+                f"· 成交模型：以 5 分钟K线收盘价模拟成交；单笔允许 "
+                f"{'/'.join(str(int(value)) for value in cfg.get('order_grams', [1, 2, 3]))}g；"
+                f"持仓上限 {cfg.get('max_position_g', 10)}g；每位大师每个交易日买入最多 "
+                f"{cfg.get('max_buys_per_day', 5)} 笔、卖出最多 "
+                f"{cfg.get('max_sells_per_day', 5)} 笔；不计滑点。\n"
                 f"· 费用：买入不收手续费；卖出按成交额的 {float(cfg.get('sell_fee_rate', 0.004)) * 100:.2f}% "
                 "收取手续费，从卖出所得中扣除。\n"
-                f"· 额度珍惜机制：每位大师每日最多 {cfg.get('max_buys_per_day', 2)} 笔买入，至少保留 "
-                f"{max(0, int(cfg.get('daily_trade_limit', 5)) - int(cfg.get('max_buys_per_day', 2)))} 笔给卖出；"
-                f"任意一笔成交后 {cfg.get('entry_cooldown_minutes', 60)} 分钟内不再新开仓位，卖出不受冷静期限制。\n"
-                "· 每日交易笔数按自然日统计；夜盘K线仍参与指标计算，但非交易时段不成交。\n"
+                "· 订单按自然日分别统计买入和卖出次数；夜盘K线仍参与指标计算，但非交易时段不成交。\n"
                 "· 五位投资大师各自独立账户、独立人民币盈亏，互不共享现金与持仓；不支持融资，"
                 "现金不足的买入信号会被拦截。\n"
                 "· 当前倾向来自最新一根已收盘的 5 分钟K线；实时价只用于盯市展示，"
@@ -1626,10 +1636,10 @@ class Dashboard(tk.Toplevel):
                 "body",
                 f"· 卖出一次的成本是成交额的 {float(cfg.get('sell_fee_rate', 0.004)) * 100:.2f}%。"
                 "一次买入再卖出的保本涨幅约 0.402%，所以高频、技术指标和K线形态策略都设置了波动率门槛，"
-                "并要求盈利目标高于这笔卖出费；网格每 0.80% 加一格、成本反弹 0.70% 才止盈，"
-                "留出约 0.30% 的净利空间。\n"
-                "· 满仓 5g 后不再响应买入倾向，空仓时不再响应卖出倾向；"
-                "交易次数达到当日上限后，当日剩余信号只展示、不成交。\n",
+                "并要求盈利目标高于这笔卖出费；网格每 0.80% 加一格、成本反弹 1.00% 才止盈，"
+                "留出约 0.60% 的净利空间。\n"
+                f"· 满仓 {cfg.get('max_position_g', 10)}g 后不再响应买入倾向，空仓时不再响应卖出倾向；"
+                "买入或卖出次数达到当日上限后，该方向的剩余信号只展示、不成交。\n",
             )
         )
         lines.append(("h", "\n四、模拟盘声明\n"))

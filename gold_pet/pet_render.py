@@ -249,7 +249,7 @@ def _draw_dashed_line(
 
 def _op_text(trade) -> str:
     word = "买" if trade.side == "BUY" else "卖"
-    return f"{trade.ts.strftime('%H:%M')} {word} {trade.price:.2f}"
+    return f"{trade.ts.strftime('%H:%M')} {word} {trade.grams}g @{trade.price:.2f}"
 
 
 def _wrap_ops(

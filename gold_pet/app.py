@@ -174,8 +174,9 @@ class GoldPetApplication:
         snapshot = self.controller.snapshot
         if not snapshot.accounts:
             return
-        max_position = int(self.config.get("max_position_g", 5))
-        daily_limit = int(self.config.get("daily_trade_limit", 5))
+        max_position = int(self.config.get("max_position_g", 10))
+        max_buys = int(self.config.get("max_buys_per_day", 5))
+        max_sells = int(self.config.get("max_sells_per_day", 5))
         for trade in reversed(snapshot.recent_trades):
             key = (trade.strategy_key, trade.ts, trade.side, trade.grams, trade.price)
             if key in self._seen_trades:
@@ -187,13 +188,20 @@ class GoldPetApplication:
                 continue
             account = snapshot.account(trade.strategy_key)
             name = account.meta.name if account else trade.strategy_key
-            today_count = account.today_trades if account else 0
+            buys_today = (
+                sum(1 for item in account.today_ops if item.side == "BUY") if account else 0
+            )
+            sells_today = (
+                sum(1 for item in account.today_ops if item.side == "SELL") if account else 0
+            )
             self.trade_toast.enqueue(
                 trade,
                 name,
-                today_count,
+                buys_today,
+                sells_today,
+                max_buys,
+                max_sells,
                 max_position,
-                daily_limit,
                 anchor=self._anchor_rect(),
             )
             log.info(

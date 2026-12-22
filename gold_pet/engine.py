@@ -54,10 +54,18 @@ class TradingEngine:
         self.daily = sorted(daily, key=lambda bar: bar.ts)
         self.fee_rate = float(config["sell_fee_rate"])
         self.trade_grams = int(config["trade_grams"])
+        raw_order_grams = config.get("order_grams", [self.trade_grams])
+        try:
+            self.order_grams = tuple(sorted({int(value) for value in raw_order_grams}))
+        except (TypeError, ValueError) as exc:
+            raise EngineError("单笔克数配置必须是正整数列表") from exc
+        if not self.order_grams or any(value <= 0 for value in self.order_grams):
+            raise EngineError("单笔克数必须大于0")
         self.max_position_g = int(config["max_position_g"])
         self.daily_trade_limit = int(config["daily_trade_limit"])
-        self.max_buys_per_day = max(0, int(config.get("max_buys_per_day", 2)))
-        self.entry_cooldown_minutes = max(0, int(config.get("entry_cooldown_minutes", 60)))
+        self.max_buys_per_day = max(0, int(config.get("max_buys_per_day", 5)))
+        self.max_sells_per_day = max(0, int(config.get("max_sells_per_day", 5)))
+        self.entry_cooldown_minutes = max(0, int(config.get("entry_cooldown_minutes", 0)))
         self.initial_cash_g = float(config.get("initial_cash_g", 5.0))
         self.initial_position_g = int(config.get("initial_position_g", 0))
         if self.trade_grams <= 0:
@@ -195,6 +203,7 @@ class TradingEngine:
                 cash=account.cash,
                 fee_rate=self.fee_rate,
                 trade_grams=self.trade_grams,
+                order_grams=self.order_grams,
                 max_position_g=self.max_position_g,
                 trades_today=trades_today,
             )
@@ -218,7 +227,7 @@ class TradingEngine:
     ) -> None:
         price = bar.close
         bias = decision.bias if decision.bias in (BUY, SELL, HOLD) else HOLD
-        grams = self.trade_grams if bias in (BUY, SELL) else 0
+        grams = int(decision.grams) if bias in (BUY, SELL) else 0
         action = HOLD
         block_reason: str | None = None
         executed = False
@@ -227,7 +236,11 @@ class TradingEngine:
 
         if bias in (BUY, SELL):
             count = account.daily_counts.get(trade_day, 0)
-            if not in_trading_window(bar.ts):
+            if grams not in self.order_grams:
+                block_reason = (
+                    f"委托克数 {grams}g 不在允许范围 {self.order_grams}"
+                )
+            elif not in_trading_window(bar.ts):
                 block_reason = "非交易时段，仅查看（可交易 08:30–12:00、13:30–17:30）"
             elif bias == BUY:
                 buys_today = sum(
@@ -238,12 +251,11 @@ class TradingEngine:
                 cooldown = timedelta(minutes=self.entry_cooldown_minutes)
                 if account.position + grams > self.max_position_g:
                     block_reason = (
-                        f"仓位已满（{account.position}/{self.max_position_g}g），不再买入"
+                        f"仓位已满（{account.position}/{self.max_position_g}g），"
+                        f"无法买入 {grams}g"
                     )
                 elif buys_today >= self.max_buys_per_day:
-                    block_reason = (
-                        f"今日买入已达 {self.max_buys_per_day} 笔，保留卖出额度"
-                    )
+                    block_reason = f"今日买入已达 {self.max_buys_per_day} 笔"
                 elif count >= self.daily_trade_limit:
                     block_reason = f"今日交易已达 {self.daily_trade_limit} 笔上限"
                 elif (
@@ -252,16 +264,21 @@ class TradingEngine:
                     and bar.ts - last_trade.ts < cooldown
                 ):
                     block_reason = (
-                        f"冷静期：距上次成交不足 {self.entry_cooldown_minutes} 分钟，"
-                        "保留当日次数"
+                        f"冷静期：距上次成交不足 {self.entry_cooldown_minutes} 分钟"
                     )
                 elif account.cash + 1e-9 < price * grams:
                     block_reason = (
                         f"现金不足：需要 ¥{price * grams:,.2f}，可用 ¥{account.cash:,.2f}"
                     )
             else:
+                sells_today = sum(
+                    1 for trade in account.trades
+                    if trade.trade_day == trade_day and trade.side == SELL
+                )
                 if account.position < grams:
                     block_reason = f"持仓不足（{account.position}g），无法卖出 {grams}g"
+                elif sells_today >= self.max_sells_per_day:
+                    block_reason = f"今日卖出已达 {self.max_sells_per_day} 笔"
                 elif count >= self.daily_trade_limit:
                     block_reason = f"今日交易已达 {self.daily_trade_limit} 笔上限"
             if block_reason is None:

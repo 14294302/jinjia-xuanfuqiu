@@ -92,7 +92,7 @@ class TradeToast:
         ):
             widget.bind("<Button-1>", lambda _event: self.on_open_dashboard())
 
-        self._queue: deque[tuple[Trade, str, int, int, int]] = deque()
+        self._queue: deque[tuple[Trade, str, int, int, int, int, int]] = deque()
         self._active = False
         self._after_id: str | None = None
         self._anchor = (0, 0, 360, 276)
@@ -101,14 +101,26 @@ class TradeToast:
         self,
         trade: Trade,
         strategy_name: str,
-        today_trades: int,
+        buys_today: int,
+        sells_today: int,
+        max_buys: int,
+        max_sells: int,
         max_position: int,
-        daily_limit: int,
         *,
         anchor: tuple[int, int, int, int],
     ) -> None:
         self._anchor = anchor
-        self._queue.append((trade, strategy_name, today_trades, max_position, daily_limit))
+        self._queue.append(
+            (
+                trade,
+                strategy_name,
+                buys_today,
+                sells_today,
+                max_buys,
+                max_sells,
+                max_position,
+            )
+        )
         if not self._active:
             self._show_next()
 
@@ -116,7 +128,15 @@ class TradeToast:
         if not self._queue:
             self._active = False
             return
-        trade, strategy_name, today_trades, max_position, daily_limit = self._queue.popleft()
+        (
+            trade,
+            strategy_name,
+            buys_today,
+            sells_today,
+            max_buys,
+            max_sells,
+            max_position,
+        ) = self._queue.popleft()
         color = UP if trade.side == "BUY" else DOWN
         self.frame.configure(highlightbackground=color, highlightcolor=color)
         self.when.configure(text=f"{trade.ts.strftime('%H:%M')} 收盘成交")
@@ -128,7 +148,8 @@ class TradeToast:
         fee_text = f" · 手续费 ¥{trade.fee:.2f}" if trade.side == "SELL" else ""
         self.detail.configure(
             text=(
-                f"今日 {today_trades}/{daily_limit} 笔 · 持仓 {trade.position_after}/{max_position}g"
+                f"今日 买{buys_today}/{max_buys} · 卖{sells_today}/{max_sells}"
+                f" · 持仓 {trade.position_after}/{max_position}g"
                 f"{fee_text}"
             )
         )

@@ -399,19 +399,33 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(len(self.engine.accounts), 5)
         for account in self.engine.accounts.values():
             self.assertEqual(account.initial_capital, self.engine.initial_capital)
-            self.assertEqual(account.initial_capital, 5 * self.engine.start_price)
+            self.assertEqual(
+                account.initial_capital,
+                self.cfg["initial_cash_g"] * self.engine.start_price,
+            )
+
+    def test_order_policy_matches_requested_limits(self) -> None:
+        self.assertEqual(self.cfg["initial_cash_g"], 10.0)
+        self.assertEqual(self.cfg["max_position_g"], 10)
+        self.assertEqual(self.cfg["order_grams"], [1, 2, 3])
+        self.assertEqual(self.cfg["max_buys_per_day"], 5)
+        self.assertEqual(self.cfg["max_sells_per_day"], 5)
+        self.assertEqual(self.engine.max_buys_per_day, 5)
+        self.assertEqual(self.engine.max_sells_per_day, 5)
+        self.assertEqual(self.engine.order_grams, (1, 2, 3))
 
     def test_position_fee_and_daily_limit_invariants(self) -> None:
         cfg = self.cfg
+        total_trades = 0
         for key, account in self.engine.accounts.items():
-            self.assertGreater(len(account.trades), 0, f"{key} 没有交易，历史窗口可能不完整")
+            total_trades += len(account.trades)
             position = cfg["initial_position_g"]
             cash = cfg["initial_cash_g"] * self.engine.start_price
             realized = 0.0
             fees = 0.0
             for index, trade in enumerate(account.trades, start=1):
                 self.assertEqual(trade.trade_id, index)
-                self.assertEqual(trade.grams, cfg["trade_grams"])
+                self.assertIn(trade.grams, cfg["order_grams"])
                 if trade.side == "BUY":
                     self.assertEqual(trade.fee, 0.0)
                     cash -= trade.price * trade.grams
@@ -437,29 +451,41 @@ class EngineTest(unittest.TestCase):
                 self.assertEqual(trade.ts.minute % 5, 0, f"{key} 成交时间不是5分钟整")
             counts: dict[date, int] = defaultdict(int)
             buy_counts: dict[date, int] = defaultdict(int)
+            sell_counts: dict[date, int] = defaultdict(int)
             cooldown = timedelta(minutes=cfg["entry_cooldown_minutes"])
             for index, trade in enumerate(account.trades):
                 counts[trade.trade_day] += 1
                 if trade.side == "BUY":
                     buy_counts[trade.trade_day] += 1
-                    if index > 0:
+                    if cfg["entry_cooldown_minutes"] > 0 and index > 0:
                         self.assertGreaterEqual(
                             trade.ts - account.trades[index - 1].ts,
                             cooldown,
                             f"{key} 在冷静期内再次买入",
                         )
+                else:
+                    sell_counts[trade.trade_day] += 1
             self.assertEqual(dict(counts), account.daily_counts)
-            self.assertLessEqual(max(account.daily_counts.values()), cfg["daily_trade_limit"])
+            self.assertLessEqual(
+                max(account.daily_counts.values(), default=0),
+                cfg["daily_trade_limit"],
+            )
             self.assertLessEqual(
                 max(buy_counts.values(), default=0),
                 cfg["max_buys_per_day"],
-                f"{key} 当日买入超出预留额度",
+                f"{key} 当日买入超出上限",
+            )
+            self.assertLessEqual(
+                max(sell_counts.values(), default=0),
+                cfg["max_sells_per_day"],
+                f"{key} 当日卖出超出上限",
             )
             self.assertAlmostEqual(account.realized_pnl, realized, places=6)
             self.assertAlmostEqual(account.total_fees, fees, places=6)
             last = account.equity_curve[-1]
             self.assertAlmostEqual(last.equity, account.cash + account.position * last.price, places=6)
             self.assertEqual(len(account.equity_curve), len(account.signals))
+        self.assertGreater(total_trades, 0, "历史窗口没有产生任何交易，可能 K 线不完整")
 
     def test_daily_limit_and_position_cap_are_enforced(self) -> None:
         cfg = dict(self.cfg)

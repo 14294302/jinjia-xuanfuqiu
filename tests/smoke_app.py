@@ -146,17 +146,19 @@ def main() -> None:
             if trade is None and snapshot.accounts:
                 account = snapshot.accounts[0]
                 price = snapshot.quote.price if snapshot.quote else snapshot.start_price
+                order_grams = list(app.config.get("order_grams", [1, 2, 3]))
+                sample_grams = 2 if 2 in order_grams else int(order_grams[0])
                 trade = Trade(
                     trade_id=1,
                     strategy_key=account.meta.key,
                     ts=datetime.now(),
                     trade_day=date.today(),
                     side="BUY",
-                    grams=int(app.config.get("trade_grams", 1)),
+                    grams=sample_grams,
                     price=price,
                     fee=0.0,
                     cash_after=account.cash,
-                    position_after=account.position + int(app.config.get("trade_grams", 1)),
+                    position_after=account.position + sample_grams,
                     avg_cost_before=account.avg_cost,
                     avg_cost_after=price,
                     realized_pnl=0.0,
@@ -164,12 +166,16 @@ def main() -> None:
                     reason="截图用示例成交",
                 )
             if trade is not None and account is not None:
+                buys_today = sum(1 for item in account.today_ops if item.side == "BUY") or 1
+                sells_today = sum(1 for item in account.today_ops if item.side == "SELL")
                 app.trade_toast.enqueue(
                     trade,
                     account.meta.name,
-                    max(account.today_trades, 1),
-                    int(app.config.get("max_position_g", 5)),
-                    int(app.config.get("daily_trade_limit", 5)),
+                    buys_today,
+                    sells_today,
+                    int(app.config.get("max_buys_per_day", 5)),
+                    int(app.config.get("max_sells_per_day", 5)),
+                    int(app.config.get("max_position_g", 10)),
                     anchor=app._anchor_rect(),
                 )
             state["stage"] = 8
