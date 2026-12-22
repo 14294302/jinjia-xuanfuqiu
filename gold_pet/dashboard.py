@@ -360,9 +360,10 @@ class Dashboard(tk.Toplevel):
         left.pack(side="left", anchor="w")
         symbol = f"{self.config.get('display_name', '沪金主连')} {self.config.get('symbol', 'AU0')}"
         unit = self.config.get("unit", "元/克")
-        tk.Label(
+        self.price_symbol_label = tk.Label(
             left, text=f"{symbol} · {unit}", bg=PANEL, fg=MUTED, font=tk_font(9)
-        ).pack(anchor="w")
+        )
+        self.price_symbol_label.pack(anchor="w")
         price_row = tk.Frame(left, bg=PANEL)
         price_row.pack(anchor="w", pady=(2, 0))
         self.price_label = tk.Label(
@@ -758,7 +759,7 @@ class Dashboard(tk.Toplevel):
         ).pack(anchor="w")
         tk.Label(
             left,
-            text="每10秒采样 · 当日5分钟K线回补 · 00:00–24:00",
+            text="每10秒采样 · 00:00–24:00",
             bg=BG,
             fg=MUTED,
             font=tk_font(9),
@@ -1016,13 +1017,18 @@ class Dashboard(tk.Toplevel):
 
     def _refresh_price_card(self, snapshot: AppSnapshot) -> None:
         quote = snapshot.quote
+        unit = snapshot.config.get("unit", "元/克")
         if quote is None:
+            self.price_symbol_label.configure(
+                text=f"{snapshot.config.get('display_name', '沪金主连')} · {unit}"
+            )
             self.price_label.configure(text="--", fg=TEXT)
             self.change_label.configure(text="—", bg=PANEL_3, fg=NEUTRAL)
             self.price_meta_label.configure(text="等待实时行情…")
             for label in self.stats_labels.values():
                 label.configure(text="--")
             return
+        self.price_symbol_label.configure(text=f"{quote.name} · {unit}")
         color = pnl_color(quote.change_pct)
         self.price_label.configure(text=fmt_price(quote.price), fg=TEXT)
         self.change_label.configure(
@@ -1033,20 +1039,25 @@ class Dashboard(tk.Toplevel):
             ),
             fg=color,
         )
-        source = "新浪财经" if quote.source == "sina" else "东方财富"
+        source = {
+            "sina": "新浪财经",
+            "sina_xau_cny": "24h · 新浪财经",
+            "eastmoney": "东方财富",
+        }.get(quote.source, quote.source)
         meta = (
             f"较昨结 {quote.change:+.2f} · 行情 {fmt_clock(quote.quote_time)} · {source}"
         )
         if snapshot.data_note.startswith("缓存"):
             meta = f"缓存行情 · 行情时间 {fmt_clock(quote.quote_time)}"
         self.price_meta_label.configure(text=meta)
+        spot = quote.source == "sina_xau_cny"
         values = {
             "prev_settlement": fmt_price(quote.prev_settlement) if quote.prev_settlement else "--",
             "open": fmt_price(quote.open),
             "high": fmt_price(quote.high),
             "low": fmt_price(quote.low),
-            "volume": _volume_text(quote.volume),
-            "open_interest": _volume_text(quote.open_interest),
+            "volume": "--" if spot else _volume_text(quote.volume),
+            "open_interest": "--" if spot else _volume_text(quote.open_interest),
         }
         for key, label in self.stats_labels.items():
             label.configure(text=values.get(key, "--"))
@@ -1544,8 +1555,9 @@ class Dashboard(tk.Toplevel):
         lines.append(
             (
                 "body",
-                "· 行情源：新浪财经沪金主连 AU0 的 5 分钟K线与日线；实时报价优先新浪，失败时回退东方财富；"
-                "本地 JSON 缓存用于断网兜底。\n"
+                "· 行情源：新浪财经沪金主连 AU0 的 5 分钟K线与日线，用于指标和模拟成交；"
+                "24 小时现价用新浪伦敦金现（hf_XAU）按新浪 USD/CNY 汇率折算成元/克，"
+                "用于球面、盯市和当日金价曲线；本地 JSON 缓存用于断网兜底。\n"
                 "· 计价单位：人民币元/克；现金、累计盈亏、手续费全部以人民币元计。\n"
                 "· 运行方式：本轮五位投资大师从记忆起点开始向前模拟；更早的 5 分钟K线只用于指标预热，不成交、不计收益。\n"
                 "· 行情归档：新浪单次 5 分钟接口最多返回约 1022 根（当前约 10 个交易日）；"
@@ -1554,8 +1566,9 @@ class Dashboard(tk.Toplevel):
                 "重启后从同一起点恢复同一账本，账本写入 data/masters/。\n"
                 "· 交易时段限制：仅周一至周五 08:30–12:00、13:30–17:30 允许模拟成交；"
                 "其他时间只展示策略倾向、最新成交和提醒，不买不卖。\n"
-                "· 本版行情为沪金主连（上期所），其行情在15:00后、11:30–13:30和夜盘部分时段没有新报价；"
-                "这些时间即使落在允许时段内，也只有最后价，不会产生新成交。\n",
+                "· 沪金主连 5 分钟K线在 15:00–21:00、11:30–13:30、02:30–09:00 和周末没有新K线；"
+                "这些时间即使落在允许时段内也不会产生新成交。24 小时折算价仍可更新，"
+                "但其休市时段只显示最后价；两者口径不同，现价与成交价之间可能出现基差。\n",
             )
         )
         if snapshot.accounts:
@@ -1593,8 +1606,8 @@ class Dashboard(tk.Toplevel):
                 "现金不足的买入信号会被拦截。\n"
                 "· 当前倾向来自最新一根已收盘的 5 分钟K线；实时价只用于盯市展示，"
                 "不参与成交，也不会使用未来数据。\n"
-                "· 今日金价每10秒采样一次，写入 data/intraday/ 下的CSV，启动时用当日5分钟K线回补；"
-                "曲线x轴固定为当日 00:00–24:00。\n"
+                "· 今日金价每10秒采样一次，写入 data/intraday/ 下的CSV；"
+                "曲线x轴固定为当日 00:00–24:00。24 小时模式不混入沪金 5 分钟K线回补。\n"
                 "· 页面层级：一级是悬浮球；单击展开二级小面板；悬停二级出现三级大师榜；点击二级或三级打开四级策略台。\n"
                 "· 二级小面板只显示近5日收益率最高的投资大师及今日操作；三级显示全部五位大师的近5日收益、当前态度和今日操作。\n"
                 "· 近5日收益率 = 当前权益 ÷ 5个自然日前权益 - 1；当前态度由最新5分钟信号和持仓推导，"

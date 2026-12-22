@@ -18,6 +18,7 @@ from gold_pet.data_source import (  # noqa: E402
     parse_bar_payload,
     parse_daily_payload,
     parse_quote_fields,
+    parse_spot_quote_text,
 )
 from gold_pet.engine import TradingEngine  # noqa: E402
 from gold_pet.intraday import IntradayRecorder  # noqa: E402
@@ -217,6 +218,26 @@ class ParseTest(unittest.TestCase):
         self.assertAlmostEqual(quote.high, 795.90)
         self.assertEqual(quote.quote_time, datetime(2026, 12, 22, 10, 58, 36))
         self.assertAlmostEqual(quote.change, 781.78 - 790.32)
+
+    def test_spot_quote_conversion(self) -> None:
+        text = (
+            'var hq_str_hf_XAU="3594.52,3618.680,3594.52,3594.87,3629.84,'
+            '3588.97,15:47:00,3618.68,3620.14,0,0,0,2026-12-22,'
+            '伦敦金（现货黄金）";\n'
+            'var hq_str_USDCNY="15:47:01,6.7090,6.7092,6.7066,42,'
+            '6.7065,6.7105,6.7063,6.7097,美元人民币,2026-12-22";'
+        )
+        now = datetime(2026, 12, 22, 15, 50, 0)
+        quote = parse_spot_quote_text(text, now=now)
+        factor = 6.7097 * 0.03215
+        self.assertAlmostEqual(quote.price, 3594.52 * factor)
+        self.assertAlmostEqual(quote.high, 3629.84 * factor)
+        self.assertAlmostEqual(quote.low, 3588.97 * factor)
+        self.assertAlmostEqual(quote.prev_settlement, 3618.68 * factor)
+        self.assertAlmostEqual(quote.open, 3620.14 * factor)
+        self.assertEqual(quote.quote_time, datetime(2026, 12, 22, 15, 47, 0))
+        self.assertEqual(quote.name, "伦敦金现折算")
+        self.assertEqual(quote.source, "sina_xau_cny")
 
     def test_forming_bar_is_excluded(self) -> None:
         payload = [

@@ -27,6 +27,11 @@ class GoldPetController:
             cache_dir(),
             symbol=config["symbol"],
             quote_code=config["quote_code"],
+            quote_mode=str(config.get("realtime_source", "au0")),
+            spot_code=str(config.get("spot_quote_code", "hf_XAU")),
+            fx_code=str(config.get("fx_quote_code", "USDCNY")),
+            spot_name=str(config.get("spot_display_name", "伦敦金现折算")),
+            conversion=float(config.get("xau_cny_conversion", 0.03215)),
         )
         self._lock = threading.RLock()
         self._stop = threading.Event()
@@ -408,6 +413,8 @@ class GoldPetController:
             return "缓存数据 · 等待实时更新"
         if self._errors:
             return "实时 · 部分数据延迟"
+        if self._quote is not None and self._quote.source == "sina_xau_cny":
+            return "24h · 伦敦金现折算 · 新浪财经"
         return "实时 · 新浪财经/东方财富"
 
     def _combined_error(self) -> str | None:
@@ -425,10 +432,14 @@ class GoldPetController:
 
     def _record_intraday(self) -> None:
         try:
+            # 沪金 5 分钟K线与 24h 折算价是两个口径，不能混进同一条当日曲线。
+            bar_backfill = (
+                [] if self.config.get("realtime_source") == "xau_cny" else self._bars
+            )
             self._intraday.update(
                 now=datetime.now(),
                 quote=self._quote,
-                bars=self._bars,
+                bars=bar_backfill,
             )
         except Exception:  # noqa: BLE001
             log.exception("今日金价采样异常")

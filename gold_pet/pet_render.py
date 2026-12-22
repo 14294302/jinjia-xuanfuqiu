@@ -436,7 +436,11 @@ def render_panel(snapshot: AppSnapshot, now: datetime | None = None) -> Image.Im
 
     d.ellipse((14, 13, 22, 21), fill=GOLD)
     d.ellipse((16.2, 15.2, 19.8, 18.8), fill=GOLD_SOFT)
-    name = str(snapshot.config.get("display_name", "沪金主连"))
+    name = (
+        snapshot.quote.name
+        if snapshot.quote is not None and snapshot.quote.name
+        else str(snapshot.config.get("display_name", "沪金主连"))
+    )
     d.text((28, 8), name, font=header_font, fill=TEXT, anchor="la")
     _draw_status_chip(d, snapshot, WINDOW_W)
 

@@ -19,6 +19,9 @@ EASTMONEY_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
     "Referer": "https://quote.eastmoney.com/",
 }
+SPOT_SOURCE = "sina_xau_cny"
+SPOT_DEFAULT_NAME = "伦敦金现折算"
+_SPOT_ASSIGNMENT = re.compile(r'var\s+hq_str_([A-Za-z0-9_]+)\s*=\s*"([^"]*)"')
 
 
 class GoldDataError(RuntimeError):
@@ -83,6 +86,83 @@ def parse_quote_text(text: str, *, symbol: str, now: datetime) -> Quote:
     return parse_quote_fields(fields, symbol=symbol, fetched_at=now)
 
 
+def parse_spot_quote_text(
+    text: str,
+    *,
+    now: datetime,
+    name: str = SPOT_DEFAULT_NAME,
+    spot_code: str = "hf_XAU",
+    fx_code: str = "USDCNY",
+    conversion: float = 0.03215,
+) -> Quote:
+    """解析新浪外盘行情并折算为人民币元/克。
+
+    hf_XAU 字段顺序：最新价、昨收、买价、卖价、最高、最低、时间、
+    昨结算、今开、持仓、空、空、日期、名称、人民币报价。
+    USDCNY 的当前价为名称字段前的最后一项；这里用倒数第三项，兼容
+    两种新浪汇率返回格式。
+    """
+    assignments = {
+        code.upper(): data.split(",")
+        for code, data in _SPOT_ASSIGNMENT.findall(text)
+    }
+    spot_fields = assignments.get(spot_code.upper())
+    fx_fields = assignments.get(fx_code.upper())
+    if not spot_fields or len(spot_fields) < 14:
+        raise GoldDataError("新浪伦敦金行情字段不足")
+    if not fx_fields or len(fx_fields) < 10:
+        raise GoldDataError("新浪美元人民币汇率字段不足")
+
+    def number(fields: list[str], index: int, *, fallback: float = 0.0) -> float:
+        with_value = (fields[index] or "").strip() if index < len(fields) else ""
+        try:
+            return float(with_value) if with_value else fallback
+        except ValueError as exc:
+            raise GoldDataError(f"新浪外盘行情数值解析失败: {with_value}") from exc
+
+    raw_price = number(spot_fields, 0) or number(spot_fields, 2) or number(spot_fields, 3)
+    if raw_price <= 0:
+        raise GoldDataError("新浪伦敦金价格为空")
+    raw_high = number(spot_fields, 4, fallback=raw_price)
+    raw_low = number(spot_fields, 5, fallback=raw_price)
+    raw_prev = number(spot_fields, 7)
+    raw_open = number(spot_fields, 8)
+    raw_bid = number(spot_fields, 2)
+    raw_ask = number(spot_fields, 3)
+
+    fx_price = number(fx_fields, 8) or number(fx_fields, 1)
+    if fx_price <= 1 or fx_price >= 20:
+        raise GoldDataError("新浪美元人民币汇率异常")
+
+    quote_date = (spot_fields[12] or "").strip()
+    clock = (spot_fields[6] or "").strip().zfill(8)
+    try:
+        quote_time = datetime.strptime(
+            f"{quote_date} {clock}", "%Y-%m-%d %H:%M:%S"
+        )
+    except ValueError:
+        quote_time = now
+    if quote_time > now + timedelta(minutes=10):
+        quote_time -= timedelta(days=1)
+
+    multiplier = float(conversion) * fx_price
+    return Quote(
+        name=name or SPOT_DEFAULT_NAME,
+        price=raw_price * multiplier,
+        open=raw_open * multiplier,
+        high=max(raw_high, raw_price) * multiplier,
+        low=min(raw_low, raw_price) * multiplier if raw_low > 0 else raw_price * multiplier,
+        prev_settlement=raw_prev * multiplier if raw_prev > 0 else raw_price * multiplier,
+        bid=raw_bid * multiplier,
+        ask=raw_ask * multiplier,
+        volume=0.0,
+        open_interest=0.0,
+        quote_time=quote_time,
+        source=SPOT_SOURCE,
+        fetched_at=now,
+    )
+
+
 def parse_bar_payload(payload: list[dict[str, Any]], *, now: datetime) -> list[Bar]:
     """只保留已经收盘的K线。接口把当前未收盘K线也按收盘时刻标在末尾。"""
     cutoff = now - timedelta(seconds=30)
@@ -138,11 +218,29 @@ def parse_daily_payload(
 class GoldDataSource:
     """新浪期货行情主源，东方财富实时报价回退，本地 JSON 缓存兜底。"""
 
-    def __init__(self, cache_dir: Path, symbol: str = "AU0", quote_code: str = "nf_AU0"):
+    def __init__(
+        self,
+        cache_dir: Path,
+        symbol: str = "AU0",
+        quote_code: str = "nf_AU0",
+        *,
+        quote_mode: str = "au0",
+        spot_code: str = "hf_XAU",
+        fx_code: str = "USDCNY",
+        spot_name: str = SPOT_DEFAULT_NAME,
+        conversion: float = 0.03215,
+    ):
+        if quote_mode not in ("au0", "xau_cny"):
+            raise ValueError(f"不支持的实时报价模式: {quote_mode}")
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.symbol = symbol
         self.quote_code = quote_code
+        self.quote_mode = quote_mode
+        self.spot_code = spot_code
+        self.fx_code = fx_code
+        self.spot_name = spot_name
+        self.conversion = conversion
         self.session = requests.Session()
 
     # ---------- network ----------
@@ -161,6 +259,8 @@ class GoldDataSource:
 
     def fetch_quote(self) -> Quote:
         now = datetime.now()
+        if self.quote_mode == "xau_cny":
+            return self._fetch_spot_quote(now=now)
         errors: list[str] = []
         try:
             url = f"https://hq.sinajs.cn/list={self.quote_code}"
@@ -175,6 +275,19 @@ class GoldDataSource:
         except Exception as exc:  # noqa: BLE001
             errors.append(f"东方财富: {exc}")
         raise GoldDataError("；".join(errors))
+
+    def _fetch_spot_quote(self, *, now: datetime) -> Quote:
+        url = f"https://hq.sinajs.cn/list={self.spot_code},{self.fx_code}"
+        response = self._get(url, headers=SINA_HEADERS, timeout=(4, 8))
+        text = response.content.decode("gb18030", errors="replace")
+        return parse_spot_quote_text(
+            text,
+            now=now,
+            name=self.spot_name,
+            spot_code=self.spot_code,
+            fx_code=self.fx_code,
+            conversion=self.conversion,
+        )
 
     def _fetch_eastmoney_quote(self, *, now: datetime) -> Quote:
         url = (
