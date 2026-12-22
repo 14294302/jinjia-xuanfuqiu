@@ -60,7 +60,7 @@ def _daily_records(account: StrategyState) -> list[dict[str, Any]]:
 
 
 class MasterMemory:
-    """五位投资大师的共享起点与各自账本。
+    """四位投资大师的共享起点与各自账本。
 
     K线和成交历史通过同一份本地行情归档重放，重启不重置；
     这里再把每位大师的逐日权益、交易和最近决策落盘，便于直接查看记忆内容。
@@ -102,10 +102,10 @@ class MasterMemory:
                 "display_name": str(config.get("display_name", "")),
                 "inception_ts": inception.ts.isoformat(),
                 "inception_price": inception.price,
-                "initial_cash_g": float(config.get("initial_cash_g", 5.0)),
+                "initial_cash_g": float(config.get("initial_cash_g", 10.0)),
                 "initial_position_g": float(config.get("initial_position_g", 0.0)),
                 "initial_capital": (
-                    float(config.get("initial_cash_g", 5.0))
+                    float(config.get("initial_cash_g", 10.0))
                     + float(config.get("initial_position_g", 0.0))
                 )
                 * inception.price,

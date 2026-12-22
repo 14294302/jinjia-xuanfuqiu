@@ -425,6 +425,8 @@ class Dashboard(tk.Toplevel):
             )
         info_card = self._build_info_card(cards_frame)
         info_card.grid(row=1, column=2, sticky="nsew", padx=6, pady=6)
+        forecast_card = self._build_forecast_card(cards_frame)
+        forecast_card.grid(row=1, column=1, sticky="nsew", padx=6, pady=6)
 
         self.notice_label = tk.Label(
             page,
@@ -538,14 +540,17 @@ class Dashboard(tk.Toplevel):
         return_row = tk.Frame(body, bg=PANEL)
         return_row.grid(row=1, column=0, sticky="ew", pady=(6, 0))
         return_row.grid_columnconfigure(1, weight=1)
+        return_box = tk.Frame(return_row, bg=PANEL)
+        return_box.grid(row=0, column=0, sticky="sw")
+        tk.Label(return_box, text="累计超额", bg=PANEL, fg=DIM, font=tk_font(8)).pack(anchor="w")
         return_label = tk.Label(
-            return_row,
+            return_box,
             text="--",
             bg=PANEL,
             fg=NEUTRAL,
             font=tk_font(17, "bold", numeric=True),
         )
-        return_label.grid(row=0, column=0, sticky="sw")
+        return_label.pack(anchor="w")
         pnl_box = tk.Frame(return_row, bg=PANEL)
         pnl_box.grid(row=0, column=1, sticky="e")
         tk.Label(pnl_box, text="累计盈亏", bg=PANEL, fg=DIM, font=tk_font(8)).pack(anchor="e")
@@ -557,9 +562,17 @@ class Dashboard(tk.Toplevel):
             font=tk_font(11, "bold", numeric=True),
         )
         pnl_label.pack(anchor="e")
+        raw_return_label = tk.Label(
+            pnl_box,
+            text="策略 --",
+            bg=PANEL,
+            fg=NEUTRAL,
+            font=tk_font(8, "bold", numeric=True),
+        )
+        raw_return_label.pack(anchor="e", pady=(2, 0))
         return5_label = tk.Label(
             pnl_box,
-            text="近5日 --",
+            text="5日超额 --",
             bg=PANEL,
             fg=NEUTRAL,
             font=tk_font(8, "bold", numeric=True),
@@ -593,7 +606,7 @@ class Dashboard(tk.Toplevel):
         )
         leader_badge = tk.Label(
             ops_header,
-            text="5日第一",
+            text="5日超额第一",
             bg=GOLD_SOFT,
             fg=GOLD,
             font=tk_font(8, "bold"),
@@ -634,6 +647,7 @@ class Dashboard(tk.Toplevel):
             "today": today_label,
             "return": return_label,
             "pnl": pnl_label,
+            "raw_return": raw_return_label,
             "return5": return5_label,
             "today_return": today_return_label,
             "metrics": metrics_label,
@@ -665,7 +679,7 @@ class Dashboard(tk.Toplevel):
         )
         self.bench_tag_label = tk.Label(
             header,
-            text="买入并持有 5g",
+            text="买入并持有 --g",
             bg=PANEL_3,
             fg=MUTED,
             font=tk_font(8),
@@ -710,6 +724,60 @@ class Dashboard(tk.Toplevel):
         self.bench_start_label.grid(row=2, column=0, sticky="ew", pady=(7, 2))
         return card
 
+    def _build_forecast_card(self, parent: tk.Misc) -> tk.Frame:
+        card = tk.Frame(
+            parent,
+            bg=PANEL,
+            highlightbackground=BORDER,
+            highlightthickness=1,
+        )
+        self._sketch_strip(card, "#7B86C9", width=8)
+        body = tk.Frame(card, bg=PANEL)
+        body.pack(side="left", fill="both", expand=True, padx=(10, 10), pady=(8, 7))
+        body.grid_columnconfigure(0, weight=1)
+        header = tk.Frame(body, bg=PANEL)
+        header.grid(row=0, column=0, sticky="ew")
+        tk.Label(header, text="神经网络预测", bg=PANEL, fg=TEXT, font=tk_font(13, "bold")).pack(
+            side="left"
+        )
+        tk.Label(
+            header,
+            text="日线 MLP",
+            bg=PANEL_3,
+            fg=MUTED,
+            font=tk_font(8),
+            padx=5,
+            pady=1,
+        ).pack(side="left", padx=(6, 0))
+        self.forecast_label = tk.Label(
+            body,
+            text="--",
+            bg=PANEL,
+            fg=NEUTRAL,
+            font=tk_font(17, "bold", numeric=True),
+        )
+        self.forecast_label.grid(row=1, column=0, sticky="w", pady=(8, 0))
+        self.forecast_state_label = tk.Label(
+            body,
+            text="模型加载中",
+            bg=PANEL,
+            fg=MUTED,
+            font=tk_font(9, "bold"),
+        )
+        self.forecast_state_label.grid(row=2, column=0, sticky="w", pady=(0, 4))
+        self.forecast_note_label = tk.Label(
+            body,
+            text="当日开盘→收盘收益率预测 · 19 特征",
+            bg=PANEL,
+            fg=TEXT_SOFT,
+            font=tk_font(8),
+            justify="left",
+            anchor="w",
+            wraplength=280,
+        )
+        self.forecast_note_label.grid(row=3, column=0, sticky="ew")
+        return card
+
     def _update_wraplength(self, width: int, labels: tuple[tk.Label, ...]) -> None:
         wrap = max(150, width - 44)
         for label in labels:
@@ -721,9 +789,33 @@ class Dashboard(tk.Toplevel):
         self.pages["chart"] = page
         header = tk.Frame(page, bg=BG)
         header.pack(fill="x", padx=24, pady=(14, 4))
-        tk.Label(header, text="累计收益率", bg=BG, fg=TEXT, font=tk_font(13, "bold")).pack(
-            anchor="w"
+        left = tk.Frame(header, bg=BG)
+        left.pack(side="left", anchor="w")
+        self.chart_title_label = tk.Label(
+            left, text="累计超额收益", bg=BG, fg=TEXT, font=tk_font(13, "bold")
         )
+        self.chart_title_label.pack(anchor="w")
+        tk.Label(
+            left,
+            text="相对买入持有；关闭勾选可查看原始收益率",
+            bg=BG,
+            fg=MUTED,
+            font=tk_font(9),
+        ).pack(anchor="w", pady=(2, 0))
+        self.chart_mode_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            header,
+            text="相对基准（超额）",
+            variable=self.chart_mode_var,
+            command=self._on_chart_mode_toggle,
+            bg=BG,
+            fg=TEXT_SOFT,
+            activebackground=BG,
+            activeforeground=TEXT,
+            selectcolor=PANEL,
+            highlightthickness=0,
+            font=tk_font(9),
+        ).pack(side="right", anchor="e")
         self.chart_container = tk.Frame(page, bg=BG)
         self.chart_container.pack(fill="both", expand=True, padx=18, pady=(4, 12))
         self.figure = Figure(figsize=(10.5, 5.4), dpi=100, facecolor=BG)
@@ -746,6 +838,13 @@ class Dashboard(tk.Toplevel):
 
     def _redraw_chart_after_resize(self) -> None:
         self._chart_resize_after = None
+        if self._tab == "chart":
+            self._refresh_chart(self.controller.snapshot, force=True)
+
+    def _on_chart_mode_toggle(self) -> None:
+        self.chart_title_label.configure(
+            text="累计超额收益" if self.chart_mode_var.get() else "累计收益率"
+        )
         if self._tab == "chart":
             self._refresh_chart(self.controller.snapshot, force=True)
 
@@ -816,7 +915,7 @@ class Dashboard(tk.Toplevel):
         tk.Label(left, text="交易明细", bg=BG, fg=TEXT, font=tk_font(13, "bold")).pack(anchor="w")
         tk.Label(
             left,
-            text="五位大师模拟成交 · 按时间倒序",
+            text="四位席位模拟成交 · 按时间倒序",
             bg=BG,
             fg=MUTED,
             font=tk_font(9),
@@ -981,7 +1080,10 @@ class Dashboard(tk.Toplevel):
         account_bits = tuple(
             (
                 account.meta.key,
+                round(account.return_pct, 5),
+                round(account.excess_return_pct, 5),
                 round(account.return_5d_pct, 5),
+                round(account.return_5d_excess_pct, 5),
                 account.attitude,
                 tuple(trade.trade_id for trade in account.today_ops),
             )
@@ -996,6 +1098,10 @@ class Dashboard(tk.Toplevel):
             snapshot.data_note,
             snapshot.leader_5d_key,
             snapshot.leader_5d_return_pct,
+            snapshot.benchmark_return_pct,
+            snapshot.benchmark_5d_return_pct,
+            snapshot.neural_prediction_pct,
+            snapshot.neural_prediction_day,
             snapshot.current_trade_day,
             account_bits,
         )
@@ -1005,6 +1111,7 @@ class Dashboard(tk.Toplevel):
         self._refresh_price_card(snapshot)
         self._refresh_cards(snapshot)
         self._refresh_info_card(snapshot)
+        self._refresh_forecast_card(snapshot)
         self._refresh_attitude_rail(snapshot)
         if snapshot.error:
             self.notice_label.configure(
@@ -1076,7 +1183,8 @@ class Dashboard(tk.Toplevel):
             if account is None:
                 card["return"].configure(text="--", fg=NEUTRAL)
                 card["pnl"].configure(text="--", fg=NEUTRAL)
-                card["return5"].configure(text="近5日 --", fg=NEUTRAL)
+                card["raw_return"].configure(text="策略 --", fg=NEUTRAL)
+                card["return5"].configure(text="5日超额 --", fg=NEUTRAL)
                 card["today_return"].configure(text="今日 --", fg=NEUTRAL)
                 card["today"].configure(text="买-- 卖--")
                 card["metrics"].configure(text="持仓 --/--g · 现金 -- · 均价 --")
@@ -1087,12 +1195,20 @@ class Dashboard(tk.Toplevel):
                 card["leader"].grid_remove()
                 card["frame"].configure(highlightbackground=BORDER)
                 continue
-            color = pnl_color(account.return_pct)
-            card["return"].configure(text=fmt_pct(account.return_pct), fg=color)
-            card["pnl"].configure(text=fmt_money(account.profit_cny, signed=True), fg=color)
+            raw_color = pnl_color(account.return_pct)
+            card["return"].configure(
+                text=fmt_pct(account.excess_return_pct),
+                fg=pnl_color(account.excess_return_pct),
+            )
+            card["pnl"].configure(
+                text=fmt_money(account.profit_cny, signed=True), fg=raw_color
+            )
+            card["raw_return"].configure(
+                text=f"策略 {fmt_pct(account.return_pct)}", fg=raw_color
+            )
             card["return5"].configure(
-                text=f"近5日 {fmt_pct(account.return_5d_pct)}",
-                fg=pnl_color(account.return_5d_pct),
+                text=f"5日超额 {fmt_pct(account.return_5d_excess_pct)}",
+                fg=pnl_color(account.return_5d_excess_pct),
             )
             card["today_return"].configure(
                 text=f"今日 {fmt_pct(account.today_return_pct)}",
@@ -1151,8 +1267,8 @@ class Dashboard(tk.Toplevel):
             label.configure(text=account.attitude, bg=bg, fg=fg)
 
     def _refresh_info_card(self, snapshot: AppSnapshot) -> None:
-        max_position = int(snapshot.config.get("max_position_g", 10))
-        self.bench_tag_label.configure(text=f"买入并持有 {max_position}g")
+        initial_cash = float(snapshot.config.get("initial_cash_g", 10))
+        self.bench_tag_label.configure(text=f"买入并持有 {initial_cash:g}g")
         if not snapshot.accounts:
             self.bench_return_label.configure(text="--", fg=NEUTRAL)
             self.bench_pnl_label.configure(text="--", fg=NEUTRAL)
@@ -1162,7 +1278,7 @@ class Dashboard(tk.Toplevel):
         color = pnl_color(snapshot.benchmark_return_pct)
         self.bench_return_label.configure(text=fmt_pct(snapshot.benchmark_return_pct), fg=color)
         bench_pnl = (
-            (price - snapshot.start_price) * max_position if price is not None else None
+            (price - snapshot.start_price) * initial_cash if price is not None else None
         )
         self.bench_pnl_label.configure(text=fmt_money(bench_pnl, signed=True), fg=color)
         self.bench_start_label.configure(
@@ -1170,6 +1286,36 @@ class Dashboard(tk.Toplevel):
                 f"记忆自 {snapshot.start_ts:%m-%d} · 起点 "
                 f"{fmt_price(snapshot.start_price)}\n"
                 f"初始权益 {fmt_money(snapshot.initial_capital)}"
+                f" · 5日基准 {fmt_pct(snapshot.benchmark_5d_return_pct)}"
+            )
+        )
+
+    def _refresh_forecast_card(self, snapshot: AppSnapshot) -> None:
+        prediction = snapshot.neural_prediction_pct
+        if prediction is None:
+            self.forecast_label.configure(text="--", fg=NEUTRAL)
+            self.forecast_state_label.configure(text="模型未加载", fg=MUTED)
+            self.forecast_note_label.configure(
+                text="日线 MLP · 19 特征 → 32/16 → 1 输出"
+            )
+            return
+        color = pnl_color(prediction)
+        self.forecast_label.configure(text=fmt_pct(prediction), fg=color)
+        day = (
+            snapshot.neural_prediction_day.strftime("%m-%d")
+            if snapshot.neural_prediction_day
+            else "--"
+        )
+        threshold = snapshot.neural_threshold_pct
+        state = "达到做多阈值" if prediction >= threshold else "低于阈值 · 空仓"
+        self.forecast_state_label.configure(
+            text=f"{day} 开盘→收盘 · {state}",
+            fg=pnl_color(prediction) if prediction >= threshold else MUTED,
+        )
+        self.forecast_note_label.configure(
+            text=(
+                f"训练截至 {snapshot.neural_model_train_end or '未知'}"
+                f" · 阈值 {threshold:.2f}%\n高置信才做多，17:20 清仓"
             )
         )
 
@@ -1297,7 +1443,12 @@ class Dashboard(tk.Toplevel):
 
     # ---------- chart ----------
     def _refresh_chart(self, snapshot: AppSnapshot, *, force: bool = False) -> None:
-        key = (snapshot.version, self._chart_size, self._tab)
+        key = (
+            snapshot.version,
+            self._chart_size,
+            self._tab,
+            self.chart_mode_var.get(),
+        )
         if not force and key == self._chart_key:
             return
         self._chart_key = key
@@ -1345,14 +1496,28 @@ class Dashboard(tk.Toplevel):
             ax.text(0.5, 0.5, "暂无净值曲线", transform=ax.transAxes, color=MUTED, ha="center")
             self.chart_canvas.draw_idle()
             return
+        excess_mode = self.chart_mode_var.get()
+        initial_cash = float(snapshot.config.get("initial_cash_g", 10))
         times = [point.ts for point in first_curve]
         for account in snapshot.accounts:
             curve = account.equity_curve
             if len(curve) != len(times):
                 times = [point.ts for point in curve]
+            if excess_mode:
+                values = [
+                    point.return_pct
+                    - (
+                        (point.price / snapshot.start_price - 1.0) * 100.0
+                        if snapshot.start_price
+                        else 0.0
+                    )
+                    for point in curve
+                ]
+            else:
+                values = [point.return_pct for point in curve]
             ax.plot(
                 [snapshot.start_ts, *[point.ts for point in curve]],
-                [0.0, *[point.return_pct for point in curve]],
+                [0.0, *values],
                 color=account.meta.color,
                 linewidth=1.7,
                 label=account.meta.name,
@@ -1362,17 +1527,29 @@ class Dashboard(tk.Toplevel):
             (point.price / snapshot.start_price - 1.0) * 100.0 if snapshot.start_price else 0.0
             for point in first_curve
         ]
-        ax.plot(
-            [snapshot.start_ts, *[point.ts for point in first_curve]],
-            [0.0, *benchmark],
-            color="#93A4BA",
-            linewidth=1.25,
-            linestyle=(0, (4, 3)),
-            label="买入持有5g",
-        )
+        if excess_mode:
+            ax.plot(
+                [snapshot.start_ts, *[point.ts for point in first_curve]],
+                [0.0, *[0.0 for _ in benchmark]],
+                color="#93A4BA",
+                linewidth=1.25,
+                linestyle=(0, (4, 3)),
+                label="买入持有基准 0%",
+            )
+        else:
+            ax.plot(
+                [snapshot.start_ts, *[point.ts for point in first_curve]],
+                [0.0, *benchmark],
+                color="#93A4BA",
+                linewidth=1.25,
+                linestyle=(0, (4, 3)),
+                label=f"买入持有 {initial_cash:g}g",
+            )
         ax.axhline(0.0, color=BORDER, linewidth=0.9)
         ax.set_title(
-            "累计收益率（人民币权益，%）",
+            "累计超额收益（策略 - 买入持有，%）"
+            if excess_mode
+            else "累计收益率（人民币权益，%）",
             color=TEXT,
             fontsize=13.5,
             loc="left",
@@ -1418,14 +1595,14 @@ class Dashboard(tk.Toplevel):
         colors = [account.meta.color for account in snapshot.accounts]
         if first_curve:
             last_price = first_curve[-1].price
-            names.append("买入持有5g")
-            profits.append((last_price - snapshot.start_price) * int(snapshot.config.get("max_position_g", 10)))
+            names.append(f"买入持有 {initial_cash:g}g")
+            profits.append((last_price - snapshot.start_price) * initial_cash)
             colors.append("#93A4BA")
         positions = list(range(len(names)))
         bars = ax2.bar(positions, profits, width=0.58, color=colors, alpha=0.92)
         ax2.axhline(0.0, color=BORDER, linewidth=0.9)
         ax2.set_title(
-            "各大师累计盈亏（人民币元，截至上一根已完成K线）",
+            "各席位累计盈亏（人民币元，截至上一根已完成K线）",
             color=TEXT,
             fontsize=12.5,
             loc="left",
@@ -1571,7 +1748,7 @@ class Dashboard(tk.Toplevel):
                 "24 小时报价，以及同一产品的 5 分钟 OHLC K 线和日线；现价、指标、"
                 "盯市和模拟成交都使用这一口径，不再混用沪金 AU0。本地 JSON 缓存用于断网兜底。\n"
                 "· 计价单位：人民币元/克；现金、累计盈亏、手续费全部以人民币元计。\n"
-                "· 运行方式：本轮五位投资大师从记忆起点开始向前模拟；更早的 5 分钟K线只用于指标预热，不成交、不计收益。\n"
+                "· 运行方式：本轮四位投资大师从记忆起点开始向前模拟；更早的 5 分钟K线只用于指标预热，不成交、不计收益。\n"
                 "· 行情归档：京东金融浙商积存金单次最多返回 3000 根 5 分钟K线（约 10 天）；"
                 "程序把每次返回与本地归档合并并持续追加，历史不会被覆盖。\n"
                 "· 大师记忆：每位大师各自保留账户、成交、逐日权益和最近决策；"
@@ -1596,6 +1773,11 @@ class Dashboard(tk.Toplevel):
                     f"初始权益 {fmt_money(snapshot.initial_capital)}。\n"
                     f"· 收益率 = (现金 + 持仓 × 最新价 - 初始权益) ÷ 初始权益；"
                     "累计盈亏 = 现金 + 持仓 × 最新价 - 初始权益（人民币元）。\n"
+                    f"· 买入持有基准按 initial_cash_g={float(cfg.get('initial_cash_g', 10)):g}g "
+                    "从起点价计算；卡片主数字显示策略累计收益率减去同期买入持有收益率，"
+                    "策略原始累计收益率保留在卡片副行和图表切换里。\n"
+                    "· 5日超额 = 策略5日收益率 - 买入持有5日收益率；"
+                    "买入持有5日收益率用5个自然日前的基准价计算。\n"
                     "· 每日收益 = 当日最新权益 ÷ 上一自然日收盘权益 - 1；首日以初始权益为基准；"
                     "每根 5 分钟K线收盘后更新，并写入各大师账本。\n",
                 )
@@ -1613,20 +1795,20 @@ class Dashboard(tk.Toplevel):
                 f"· 费用：买入不收手续费；卖出按成交额的 {float(cfg.get('sell_fee_rate', 0.004)) * 100:.2f}% "
                 "收取手续费，从卖出所得中扣除。\n"
                 "· 订单按自然日分别统计买入和卖出次数；夜盘K线仍参与指标计算，但非交易时段不成交。\n"
-                "· 五位投资大师各自独立账户、独立人民币盈亏，互不共享现金与持仓；不支持融资，"
+                "· 四位投资大师各自独立账户、独立人民币盈亏，互不共享现金与持仓；不支持融资，"
                 "现金不足的买入信号会被拦截。\n"
                 "· 当前倾向来自最新一根已收盘的 5 分钟K线；实时价只用于盯市展示，"
                 "不参与成交，也不会使用未来数据。\n"
                 "· 今日金价每10秒采样一次，写入 data/intraday/ 下的CSV；启动时用当日"
                 "浙商积存金 5 分钟K线回补，曲线x轴固定为当日 00:00–24:00。\n"
-                "· 页面层级：一级是悬浮球；单击展开二级小面板；悬停二级出现三级大师榜；点击二级或三级打开四级策略台。\n"
-                "· 二级小面板只显示近5日收益率最高的投资大师及今日操作；三级显示全部五位大师的近5日收益、当前态度和今日操作。\n"
+                "· 页面层级：一级是悬浮球；单击展开二级小面板；悬停二级出现三级席位榜；点击二级或三级打开四级策略台。\n"
+                "· 二级小面板只显示近5日超额收益最高的投资大师及今日操作；三级显示全部四位大师的近5日超额收益、当前态度和今日操作。\n"
                 "· 近5日收益率 = 当前权益 ÷ 5个自然日前权益 - 1；当前态度由最新5分钟信号和持仓推导，"
                 "取值为观望、看多、看跌、准备买入、准备卖出。\n"
                 "· 点击悬浮球可收起小面板；有新成交时会弹出提醒。\n",
             )
         )
-        lines.append(("h", "\n二、五位投资大师\n"))
+        lines.append(("h", "\n二、四位投资大师\n"))
         for index, meta in enumerate(STRATEGY_METAS, start=1):
             lines.append(("sub", f"{index}. {meta.name}（{meta.school}）\n"))
             lines.append(("body", f"{meta.rule}\n\n"))
@@ -1635,8 +1817,8 @@ class Dashboard(tk.Toplevel):
             (
                 "body",
                 f"· 卖出一次的成本是成交额的 {float(cfg.get('sell_fee_rate', 0.004)) * 100:.2f}%。"
-                "一次买入再卖出的保本涨幅约 0.402%，所以高频、突破等策略要求盈利目标高于这笔卖出费；"
-                "超跌派在极低位置分批买、共振派用日线过滤和移动止盈拉长盈利；"
+                "一次买入再卖出的保本涨幅约 0.402%，所以高频、神经网络等策略要求盈利目标高于这笔卖出费；"
+                "超跌派在极低位置分批买；神经网络派只在模型预测站上阈值时做多，其余时间空仓；"
                 "网格每 0.80% 加一格、成本反弹 1.00% 才止盈，留出约 0.60% 的净利空间。\n"
                 f"· 满仓 {cfg.get('max_position_g', 10)}g 后不再响应买入倾向，空仓时不再响应卖出倾向；"
                 "买入或卖出次数达到当日上限后，该方向的剩余信号只展示、不成交。\n",

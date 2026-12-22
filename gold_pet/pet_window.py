@@ -299,7 +299,7 @@ class DetailPanel:
         accounts = tuple(
             (
                 account.meta.key,
-                round(account.return_5d_pct, 5),
+                round(account.return_5d_excess_pct, 5),
                 account.attitude,
                 tuple(trade.trade_id for trade in account.today_ops),
             )

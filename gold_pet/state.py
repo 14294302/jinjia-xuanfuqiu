@@ -18,7 +18,9 @@ class AccountView:
     equity: float
     initial_capital: float
     return_pct: float
+    excess_return_pct: float
     return_5d_pct: float
+    return_5d_excess_pct: float
     today_return_pct: float
     today_profit_cny: float
     profit_cny: float
@@ -57,6 +59,11 @@ class AppSnapshot:
     version: int
     quote_seq: int
     benchmark_return_pct: float
+    benchmark_5d_return_pct: float
+    neural_prediction_pct: float | None
+    neural_prediction_day: date | None
+    neural_model_train_end: str
+    neural_threshold_pct: float
     leader_key: str | None
     leader_return_pct: float | None
     leader_5d_key: str | None
@@ -129,6 +136,11 @@ def make_snapshot(
             version=version,
             quote_seq=quote_seq,
             benchmark_return_pct=0.0,
+            benchmark_5d_return_pct=0.0,
+            neural_prediction_pct=None,
+            neural_prediction_day=None,
+            neural_model_train_end="",
+            neural_threshold_pct=0.0,
             leader_key=None,
             leader_return_pct=None,
             leader_5d_key=None,
@@ -162,6 +174,25 @@ def make_snapshot(
     leader_5d_key: str | None = None
     leader_5d_return: float | None = None
     baseline_cutoff = now - timedelta(days=5)
+    benchmark = (
+        (valuation_price / engine.start_price - 1.0) * 100.0 if engine.start_price > 0 else 0.0
+    )
+    benchmark_5d_baseline = engine.start_price
+    if baseline_cutoff >= engine.account_start_ts:
+        for bar in engine.bars:
+            if bar.ts <= baseline_cutoff:
+                benchmark_5d_baseline = bar.close
+            else:
+                break
+    benchmark_5d = (
+        (valuation_price / benchmark_5d_baseline - 1.0) * 100.0
+        if benchmark_5d_baseline > 0
+        else 0.0
+    )
+    neural_prediction_pct = engine.features.neural_pred[-1] if engine.features.neural_pred else None
+    neural_prediction_day = (
+        engine.features.bars[-1].ts.date() if engine.features.bars else None
+    )
     for key, state in engine.accounts.items():
         all_trades.extend(state.trades)
         last_today = state.last_trade_today(current_day)
@@ -207,7 +238,9 @@ def make_snapshot(
                 equity=equity,
                 initial_capital=state.initial_capital,
                 return_pct=return_pct,
+                excess_return_pct=return_pct - benchmark,
                 return_5d_pct=return_5d_pct,
+                return_5d_excess_pct=return_5d_pct - benchmark_5d,
                 today_return_pct=today_return_pct,
                 today_profit_cny=today_profit_cny,
                 profit_cny=profit_cny,
@@ -229,8 +262,9 @@ def make_snapshot(
         if leader_return is None or return_pct > leader_return:
             leader_return = return_pct
             leader_key = key
-        if leader_5d_return is None or return_5d_pct > leader_5d_return:
-            leader_5d_return = return_5d_pct
+        excess_5d_pct = return_5d_pct - benchmark_5d
+        if leader_5d_return is None or excess_5d_pct > leader_5d_return:
+            leader_5d_return = excess_5d_pct
             leader_5d_key = key
         if last_today is not None and (latest_today is None or last_today.ts >= latest_today.ts):
             latest_today = last_today
@@ -253,9 +287,6 @@ def make_snapshot(
         status_text_for_snapshot = "行情延迟"
         can_trade = False
     recent_trades = tuple(sorted(all_trades, key=lambda trade: trade.ts, reverse=True)[:12])
-    benchmark = (
-        (valuation_price / engine.start_price - 1.0) * 100.0 if engine.start_price > 0 else 0.0
-    )
     return AppSnapshot(
         quote=replace(quote) if quote else None,
         accounts=tuple(accounts),
@@ -275,6 +306,11 @@ def make_snapshot(
         version=version,
         quote_seq=quote_seq,
         benchmark_return_pct=benchmark,
+        benchmark_5d_return_pct=benchmark_5d,
+        neural_prediction_pct=neural_prediction_pct,
+        neural_prediction_day=neural_prediction_day,
+        neural_model_train_end=engine.features.neural_train_end,
+        neural_threshold_pct=engine.features.neural_threshold_pct,
         leader_key=leader_key,
         leader_return_pct=leader_return,
         leader_5d_key=leader_5d_key,

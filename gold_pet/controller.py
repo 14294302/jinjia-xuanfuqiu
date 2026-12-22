@@ -243,10 +243,10 @@ class GoldPetController:
                 config=self.config,
             )
             log.info(
-                "五位投资大师记忆起点：%s，起点价 %.2f，初始权益 %.2f 元",
+                "四位投资大师记忆起点：%s，起点价 %.2f，初始权益 %.2f 元",
                 self._inception.ts.isoformat(),
                 self._inception.price,
-                (float(self.config.get("initial_cash_g", 5.0)) + float(self.config.get("initial_position_g", 0.0)))
+                (float(self.config.get("initial_cash_g", 10.0)) + float(self.config.get("initial_position_g", 0.0)))
                 * self._inception.price,
             )
 

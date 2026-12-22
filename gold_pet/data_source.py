@@ -442,7 +442,7 @@ class GoldDataSource:
         self, *, now: datetime, daily: bool
     ) -> list[Bar] | list[DailyBar]:
         history_flag = self._daily_history_loaded if daily else self._bars_history_loaded
-        limit = 500 if daily else 3000
+        limit = 1000 if daily else 3000
         if history_flag:
             limit = 60 if daily else 300
         payload = self._post_json(

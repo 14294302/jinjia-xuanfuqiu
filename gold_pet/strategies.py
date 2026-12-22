@@ -7,8 +7,9 @@ from math import sqrt
 from typing import Any
 
 from .models import Bar, DailyBar, StrategyMeta, Trade
+from .neural import load_predictor, predict_bars
 
-# 五个流派，各自独立模拟账户、独立统计人民币盈亏。
+# 四个流派，各自独立模拟账户、独立统计人民币盈亏。
 STRATEGY_METAS: list[StrategyMeta] = [
     StrategyMeta(
         key="grid",
@@ -35,30 +36,6 @@ STRATEGY_METAS: list[StrategyMeta] = [
         color="#C47D7D",
     ),
     StrategyMeta(
-        key="resonance",
-        name="趋势共振派",
-        school="多周期共振",
-        description="日线定方向，5分钟回踩 EMA72 低吸，1.2% 后启动移动止盈",
-        rule=(
-            "日线趋势向上（当前价在20日均线上方、日线MACD柱不为负）时，"
-            "5分钟回踩 EMA72 附近企稳，或 RSI14 回到 40–50 后拐头向上，买入 2–3g；"
-            "浮盈达到 1.20% 后启动 0.40% 移动止盈，从持仓最高收盘价回撤 0.40% 时卖出 1–3g；"
-            "日线趋势不成立时不开新仓。"
-        ),
-        color="#6F9BA6",
-    ),
-    StrategyMeta(
-        key="breakout",
-        name="趋势突破派",
-        school="通道突破",
-        description="唐奇安 48 根 5 分钟通道，首次突破才动手，默认 2–3g",
-        rule=(
-            "唐奇安 48 根 5 分钟通道：收盘首次突破前高 0.06% 且 ATR14≥0.15%、RSI14<72 时"
-            "买入 2–3g（ATR≥0.18% 时 3g）；收盘首次跌破前低 0.06% 时卖出，单次最多 3g。"
-        ),
-        color="#8CA995",
-    ),
-    StrategyMeta(
         key="hft",
         name="高频短线派",
         school="高频交易",
@@ -69,6 +46,18 @@ STRATEGY_METAS: list[StrategyMeta] = [
             "浮盈达到 0.80% 或 EMA4 下穿 EMA12 时卖出，单次最多 3g；17:20 前清仓不留隔夜。"
         ),
         color="#C09378",
+    ),
+    StrategyMeta(
+        key="neural",
+        name="神经网络派",
+        school="本地机器学习",
+        description="日线 MLP 预测当天开盘到收盘收益，预测站上阈值才日内做多，17:20 清仓",
+        rule=(
+            "日线 MLP（19 个价量/形态特征，预测当日开盘到收盘收益率）只在训练截止日之后实盘推理；"
+            "09:00 首根 5 分钟 K 线预测值达到阈值（当前 0.55%）时买入 3g，17:20 清仓；"
+            "预测为负或低于阈值时空仓，不做逆势抄底。模型只在本地训练并导出权重，运行时不依赖 PyTorch。"
+        ),
+        color="#7B86C9",
     ),
 ]
 STRATEGY_BY_KEY: dict[str, StrategyMeta] = {meta.key: meta for meta in STRATEGY_METAS}
@@ -115,6 +104,9 @@ class Features:
     daily_macd_hist: list[float | None]
     daily_ma20_up: list[bool]
     daily_macd_up: list[bool]
+    neural_pred: list[float | None]
+    neural_threshold_pct: float
+    neural_train_end: str
 
     @classmethod
     def build(cls, bars: list[Bar], daily: list[DailyBar] | None = None) -> "Features":
@@ -142,6 +134,14 @@ class Features:
         daily_ma20, daily_macd_hist, daily_ma20_up, daily_macd_up = _daily_bias(
             bars, daily or []
         )
+        predictor = load_predictor()
+        neural_pred = (
+            predict_bars(bars, daily or [], predictor)
+            if predictor is not None
+            else [None] * n
+        )
+        neural_threshold_pct = predictor.threshold_pct if predictor is not None else 0.0
+        neural_train_end = predictor.train_end if predictor is not None else ""
 
         window = 48
         donchian_high: list[float | None] = [None] * n
@@ -181,6 +181,9 @@ class Features:
             daily_macd_hist=daily_macd_hist,
             daily_ma20_up=daily_ma20_up,
             daily_macd_up=daily_macd_up,
+            neural_pred=neural_pred,
+            neural_threshold_pct=neural_threshold_pct,
+            neural_train_end=neural_train_end,
         )
 
 
@@ -207,12 +210,10 @@ def evaluate_strategy(key: str, ctx: StrategyContext) -> StrategyDecision:
         return _grid(ctx)
     if key == "oversold":
         return _oversold(ctx)
-    if key == "resonance":
-        return _resonance(ctx)
-    if key == "breakout":
-        return _breakout(ctx)
     if key == "hft":
         return _hft(ctx)
+    if key == "neural":
+        return _neural(ctx)
     raise KeyError(f"未知流派: {key}")
 
 
@@ -324,58 +325,44 @@ def _oversold(ctx: StrategyContext) -> StrategyDecision:
     )
 
 
-def _resonance(ctx: StrategyContext) -> StrategyDecision:
+def _neural(ctx: StrategyContext) -> StrategyDecision:
+    """日线模型给出当日开盘到收盘的预测，只在早盘开仓、尾盘清仓。"""
     f = ctx.features
     i = ctx.index
-    if i < 200:
-        return _hold("等待200根5分钟K线和日线趋势")
     bar = f.bars[i]
-    close = bar.close
-    high_since_entry = max(ctx.position_high, ctx.avg_cost)
+    pred = f.neural_pred[i]
+    threshold = f.neural_threshold_pct
+    train_end = date.fromisoformat(f.neural_train_end) if f.neural_train_end else None
+    if train_end is not None and bar.ts.date() <= train_end:
+        return _hold(f"模型训练截止 {train_end.isoformat()}，此前不交易")
 
-    if ctx.position > 0 and ctx.avg_cost > 0:
-        trailing_active = high_since_entry >= ctx.avg_cost * 1.012
-        if trailing_active and close <= high_since_entry * (1.0 - 0.004):
+    if ctx.position > 0:
+        if bar.ts.hour * 60 + bar.ts.minute >= 17 * 60 + 20:
             grams = _sell_size(ctx)
-            return _sell(
-                f"浮盈曾达1.20%后回撤0.40%（最高 {high_since_entry:.2f}，"
-                f"现价 {close:.2f}），移动止盈 {grams}g",
-                grams,
-            )
+            return _sell(f"神经预测日内单，17:20 清仓，卖出 {grams}g", grams)
         return _hold(
-            f"持有中；最高 {high_since_entry:.2f}，"
-            f"{'已启动' if trailing_active else '未启动'} 0.40% 移动止盈"
+            f"持有神经预测多单；预测 {pred:+.2f}%"
+            if pred is not None
+            else "持有神经预测多单，等待17:20"
         )
 
-    if not f.daily_ma20_up[i] or not f.daily_macd_up[i]:
-        return _hold("日线趋势不成立：价格未站上20日均线或日线MACD柱为负，空仓等待")
-    ema72 = f.ema72[i]
-    prev_close = f.bars[i - 1].close
-    low = bar.low
-    rsi = f.rsi14[i]
-    prev_rsi = f.rsi14[i - 1]
-    near_ema72 = low <= ema72 * 1.004 and close > ema72
-    stabilized = close > bar.open and close > prev_close
-    rsi_turn = (
-        rsi is not None
-        and prev_rsi is not None
-        and 40.0 <= rsi <= 50.0
-        and rsi > prev_rsi
-        and close > ema72
-    )
-    if not ((near_ema72 and stabilized) or rsi_turn):
-        return _hold(
-            f"日线向上，等待回踩EMA72企稳或RSI14拐头；"
-            f"现价 {close:.2f}，EMA72 {ema72:.2f}"
+    if pred is None:
+        return _hold("神经网络模型未加载，本次不交易")
+    if (
+        bar.ts.hour == 9
+        and bar.ts.minute <= 5
+        and pred >= threshold
+    ):
+        grams = _buy_size(ctx, ctx.trade_grams or 3)
+        if grams <= 0:
+            return _hold("神经预测达到阈值，但仓位已满或现金不足")
+        return _buy(
+            f"神经网络预测当日开盘到收盘 {pred:+.2f}%，"
+            f"高于阈值 {threshold:.2f}%，买入 {grams}g",
+            grams,
         )
-    wanted = 3 if rsi_turn and f.daily_macd_hist[i] is not None and f.daily_macd_hist[i] > 0 else 2
-    grams = _buy_size(ctx, wanted)
-    if grams <= 0:
-        return _hold("共振买点出现，但仓位已满或现金不足")
-    return _buy(
-        f"日线趋势向上（MA20上方、MACD柱非负），5分钟回踩EMA72企稳/RSI拐头，"
-        f"买入 {grams}g",
-        grams,
+    return _hold(
+        f"神经网络预测 {pred:+.2f}%，阈值 {threshold:.2f}%，空仓等待"
     )
 
 
@@ -434,229 +421,6 @@ def _hft(ctx: StrategyContext) -> StrategyDecision:
             grams,
         )
     return _hold("等待 EMA4/EMA12 金叉")
-
-
-def _tech(ctx: StrategyContext) -> StrategyDecision:
-    f = ctx.features
-    i = ctx.index
-    if i < 2:
-        return _hold("等待足够K线")
-    fee = max(0.0, ctx.fee_rate)
-    min_atr = 0.12  # 百分数口径
-    hist_now = f.macd_hist[i]
-    hist_prev = f.macd_hist[i - 1]
-    rsi = f.rsi14[i]
-    crossed_up = hist_prev <= 0 < hist_now
-    crossed_down = hist_prev >= 0 > hist_now
-
-    if crossed_down and ctx.position > 0:
-        grams = _sell_size(ctx)
-        return _sell(f"MACD 柱由正转负（死叉），卖出 {grams}g", grams)
-    if rsi is not None and rsi >= 78 and ctx.position > 0:
-        grams = _sell_size(ctx)
-        return _sell(f"RSI14={rsi:.1f} 进入超买区，止盈卖出 {grams}g", grams)
-
-    atr_pct = f.atr14_pct[i]
-    if atr_pct < min_atr:
-        return _hold(
-            f"ATR14={atr_pct:.2f}% 低于 {min_atr:.2f}%，暂不交易",
-        )
-    if crossed_up:
-        if f.ema24[i] <= f.ema72[i]:
-            return _hold("MACD 金叉，但 EMA24 仍在 EMA72 下方，逆势不做多")
-        if f.macd_dif[i] <= 0:
-            return _hold("MACD 金叉，但 DIF 仍在零轴下方，趋势不够强")
-        if rsi is not None and rsi >= 60:
-            return _hold(f"MACD 金叉，但 RSI14={rsi:.1f} 偏高，不追")
-        wanted = 2
-        if atr_pct >= 0.15:
-            wanted = 3
-        grams = _buy_size(ctx, wanted)
-        if grams <= 0:
-            return _hold("出现金叉，但仓位已满或现金不足")
-        rsi_text = f"{rsi:.1f}" if rsi is not None else "—"
-        return _buy(
-            f"MACD 柱由负转正，DIF>0，EMA24>EMA72，RSI14={rsi_text}，"
-            f"ATR14={atr_pct:.2f}%，买入 {grams}g",
-            grams,
-        )
-    return _hold("等待 MACD 金叉或超买止盈条件")
-
-
-def _candle(ctx: StrategyContext) -> StrategyDecision:
-    f = ctx.features
-    i = ctx.index
-    if i < 2:
-        return _hold("等待足够K线")
-    fee = max(0.0, ctx.fee_rate)
-    min_atr = 0.14  # 百分数口径
-    atr_pct = f.atr14_pct[i]
-    if atr_pct < min_atr:
-        return _hold(
-            f"ATR14={atr_pct:.2f}% 低于 {min_atr:.2f}%，形态胜率不足以覆盖费用",
-        )
-    names = _candle_patterns(f.bars, i)
-    rsi = f.rsi14[i]
-    close = f.bars[i].close
-    ema24 = f.ema24[i]
-    ema72 = f.ema72[i]
-    dif = f.macd_dif[i]
-    bullish_reversal = {"看涨吞没", "锤子线"}
-    bullish_continuation = {"阳线实体", "三连阳"}
-    bearish_reversal = {"看跌吞没", "射击之星"}
-    bearish_continuation = {"阴线实体", "三连阴"}
-    bull_rev = [name for name in names if name in bullish_reversal]
-    bull_cont = [name for name in names if name in bullish_continuation]
-    bear_rev = [name for name in names if name in bearish_reversal]
-    bear_cont = [name for name in names if name in bearish_continuation]
-
-    buy_reasons: list[str] = []
-    sell_reasons: list[str] = []
-    rsi_text = f"{rsi:.1f}" if rsi is not None else "—"
-    rsi_buy_ok = rsi is not None and 40 <= rsi <= 53
-    rsi_sell_ok = rsi is not None and 34 <= rsi <= 60
-    trend_up = close > ema24 and close > ema72 and dif > 0
-    if bull_rev and trend_up and rsi is not None and 40 <= rsi < 50:
-        buy_reasons.append(f"{'/'.join(bull_rev)}，RSI14={rsi_text}<50，趋势向上")
-    if bull_cont and trend_up and rsi_buy_ok:
-        buy_reasons.append(f"{'/'.join(bull_cont)}，站上 EMA24/72，RSI14={rsi_text}")
-    if bear_rev and close < ema24 and rsi_sell_ok and rsi > 50:
-        sell_reasons.append(f"{'/'.join(bear_rev)}，RSI14={rsi_text}>50，跌破 EMA24")
-    if bear_cont and close < ema24 and rsi_sell_ok:
-        sell_reasons.append(f"{'/'.join(bear_cont)}且跌破 EMA24，RSI14={rsi_text}")
-
-    if buy_reasons and sell_reasons:
-        return _hold("同时出现多空K线形态，信号冲突，观望")
-    if buy_reasons:
-        wanted = 3 if bull_rev else 2
-        grams = _buy_size(ctx, wanted)
-        if grams <= 0:
-            return _hold("出现看涨形态，但仓位已满或现金不足")
-        return _buy("；".join(buy_reasons) + f"，买入 {grams}g", grams)
-    if sell_reasons:
-        wanted = 3 if bear_rev else 2
-        grams = _sell_size(ctx, wanted)
-        if grams <= 0:
-            return _hold("出现看跌形态，但当前无持仓")
-        return _sell("；".join(sell_reasons) + f"，卖出 {grams}g", grams)
-    return _hold("未出现有效K线形态")
-
-
-def _candle_patterns(bars: list[Bar], i: int) -> list[str]:
-    names: list[str] = []
-    if i < 0:
-        return names
-    cur = bars[i]
-    cur_open, cur_close, cur_high, cur_low = cur.open, cur.close, cur.high, cur.low
-    cur_range = cur_high - cur_low
-    cur_body = abs(cur_close - cur_open)
-    cur_bull = cur_close > cur_open
-    cur_bear = cur_close < cur_open
-    if cur_range > 0:
-        upper = cur_high - max(cur_open, cur_close)
-        lower = min(cur_open, cur_close) - cur_low
-        if i >= 1:
-            prev = bars[i - 1]
-            prev_body = abs(prev.close - prev.open)
-            prev_bear = prev.close < prev.open
-            prev_bull = prev.close > prev.open
-            if (
-                cur_bull
-                and prev_bear
-                and cur_open <= prev.close
-                and cur_close >= prev.open
-                and cur_body > prev_body
-            ):
-                names.append("看涨吞没")
-            if (
-                cur_bear
-                and prev_bull
-                and cur_open >= prev.close
-                and cur_close <= prev.open
-                and cur_body > prev_body
-            ):
-                names.append("看跌吞没")
-        if (
-            cur_body <= cur_range * 0.45
-            and lower >= cur_body * 2.0
-            and upper <= cur_range * 0.35
-        ):
-            names.append("锤子线")
-        if (
-            cur_body <= cur_range * 0.45
-            and upper >= cur_body * 2.0
-            and lower <= cur_range * 0.35
-        ):
-            names.append("射击之星")
-        if cur_bull and cur_body >= cur_range * 0.75:
-            names.append("阳线实体")
-        if cur_bear and cur_body >= cur_range * 0.75:
-            names.append("阴线实体")
-    if i >= 2:
-        last3 = bars[i - 2 : i + 1]
-        if all(bar.close > bar.open for bar in last3):
-            bodies_ok = all(
-                (bar.close - bar.open) >= max(bar.high - bar.low, 1e-9) * 0.45
-                for bar in last3
-            )
-            closes_up = last3[0].close < last3[1].close < last3[2].close
-            if bodies_ok and closes_up:
-                names.append("三连阳")
-        if all(bar.close < bar.open for bar in last3):
-            bodies_ok = all(
-                (bar.open - bar.close) >= max(bar.high - bar.low, 1e-9) * 0.45
-                for bar in last3
-            )
-            closes_down = last3[0].close > last3[1].close > last3[2].close
-            if bodies_ok and closes_down:
-                names.append("三连阴")
-    return names
-
-
-def _breakout(ctx: StrategyContext) -> StrategyDecision:
-    f = ctx.features
-    i = ctx.index
-    if i < 49:
-        return _hold("等待足够K线")
-    fee = max(0.0, ctx.fee_rate)
-    min_atr = 0.15  # 百分数口径
-    atr_pct = f.atr14_pct[i]
-    if atr_pct < min_atr:
-        return _hold(
-            f"ATR14={atr_pct:.2f}% 低于 {min_atr:.2f}%，突破幅度不足以覆盖费用",
-        )
-    high = f.donchian_high[i]
-    low = f.donchian_low[i]
-    prev_high = f.prev_donchian_high[i]
-    prev_low = f.prev_donchian_low[i]
-    if high is None or low is None or prev_high is None or prev_low is None:
-        return _hold("等待足够K线")
-    buffer = max(0.0005, fee * 0.15)
-    close = f.bars[i].close
-    prev_close = f.bars[i - 1].close
-    if close > high * (1.0 + buffer) and prev_close <= prev_high * (1.0 + buffer):
-        if f.rsi14[i] is not None and f.rsi14[i] >= 72:
-            return _hold("突破成立，但 RSI14 已偏高，不追")
-        wanted = 3 if atr_pct >= 0.18 else 2
-        grams = _buy_size(ctx, wanted)
-        if grams <= 0:
-            return _hold("突破成立，但仓位已满或现金不足")
-        return _buy(
-            f"首次突破48根高点 {high:.2f}（+{buffer * 100:.2f}%），"
-            f"ATR14={atr_pct:.2f}%，买入 {grams}g",
-            grams,
-        )
-    if (
-        close < low * (1.0 - buffer)
-        and prev_close >= prev_low * (1.0 - buffer)
-        and ctx.position > 0
-    ):
-        grams = _sell_size(ctx)
-        return _sell(
-            f"首次跌破48根低点 {low:.2f}（-{buffer * 100:.2f}%），卖出 {grams}g",
-            grams,
-        )
-    return _hold(f"价格位于48根通道 {low:.2f} ~ {high:.2f} 内")
 
 
 def _grid(ctx: StrategyContext) -> StrategyDecision:

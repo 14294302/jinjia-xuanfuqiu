@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""从指定起点重建五位投资大师的持久账本。
+"""从指定起点重建四位投资大师的持久账本。
 
 运行前必须退出正在运行的金宝。旧账本会完整备份到 data/backups/，
 不会被删除。示例：
@@ -131,10 +131,10 @@ def main() -> int:
         "display_name": str(config.get("display_name", "")),
         "inception_ts": start.isoformat(),
         "inception_price": price,
-        "initial_cash_g": float(config.get("initial_cash_g", 5.0)),
+        "initial_cash_g": float(config.get("initial_cash_g", 10.0)),
         "initial_position_g": float(config.get("initial_position_g", 0.0)),
         "initial_capital": (
-            float(config.get("initial_cash_g", 5.0))
+            float(config.get("initial_cash_g", 10.0))
             + float(config.get("initial_position_g", 0.0))
         )
         * price,
@@ -142,7 +142,7 @@ def main() -> int:
     _atomic_write_json(old_dir / "inception.json", inception)
     MasterMemory(old_dir).sync(engine, saved_at=datetime.now())
     print(f"新起点已写入: {old_dir / 'inception.json'}")
-    print(f"五位大师账本已重建: {old_dir}")
+    print(f"四位大师账本已重建: {old_dir}")
     return 0
 
 

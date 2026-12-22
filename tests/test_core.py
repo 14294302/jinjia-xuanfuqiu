@@ -400,11 +400,11 @@ class EngineTest(unittest.TestCase):
     def test_new_strategy_roster(self) -> None:
         self.assertEqual(
             [meta.key for meta in STRATEGY_METAS],
-            ["grid", "oversold", "resonance", "breakout", "hft"],
+            ["grid", "oversold", "hft", "neural"],
         )
         self.assertEqual(
             [meta.name for meta in STRATEGY_METAS],
-            ["网格波段派", "极端超跌派", "趋势共振派", "趋势突破派", "高频短线派"],
+            ["网格波段派", "极端超跌派", "高频短线派", "神经网络派"],
         )
 
     def test_new_feature_columns(self) -> None:
@@ -416,6 +416,10 @@ class EngineTest(unittest.TestCase):
         self.assertIsNotNone(features.daily_macd_hist[-1])
         self.assertIsInstance(features.daily_ma20_up[-1], bool)
         self.assertIsInstance(features.daily_macd_up[-1], bool)
+        self.assertEqual(len(features.neural_pred), len(self.bars))
+        self.assertIsNotNone(features.neural_pred[-1])
+        self.assertGreater(features.neural_threshold_pct, 0.0)
+        self.assertTrue(features.neural_train_end)
 
     def test_hft_is_not_gutted_to_single_trade(self) -> None:
         hft = self.engine.accounts["hft"]
@@ -430,7 +434,7 @@ class EngineTest(unittest.TestCase):
             self.assertIn(sell.trade_day, buy_days, "HFT 必须日内平仓")
 
     def test_five_independent_accounts(self) -> None:
-        self.assertEqual(len(self.engine.accounts), 5)
+        self.assertEqual(len(self.engine.accounts), 4)
         for account in self.engine.accounts.values():
             self.assertEqual(account.initial_capital, self.engine.initial_capital)
             self.assertEqual(
@@ -622,17 +626,26 @@ class EngineTest(unittest.TestCase):
             intraday_points=points,
             intraday_seq=2,
         )
-        self.assertEqual(len(snapshot.accounts), 5)
+        self.assertEqual(len(snapshot.accounts), 4)
         self.assertEqual(len(snapshot.intraday_points), 2)
         self.assertEqual(snapshot.intraday_seq, 2)
         self.assertEqual(len(snapshot.recent_trades), min(12, sum(len(a.trades) for a in snapshot.accounts)))
         returns = [account.return_pct for account in snapshot.accounts]
         self.assertEqual(snapshot.leader_key, snapshot.accounts[returns.index(max(returns))].meta.key)
-        returns_5d = [account.return_5d_pct for account in snapshot.accounts]
+        excess_5d = [account.return_5d_excess_pct for account in snapshot.accounts]
         self.assertEqual(
             snapshot.leader_5d_key,
-            snapshot.accounts[returns_5d.index(max(returns_5d))].meta.key,
+            snapshot.accounts[excess_5d.index(max(excess_5d))].meta.key,
         )
+        for account in snapshot.accounts:
+            self.assertAlmostEqual(
+                account.excess_return_pct,
+                account.return_pct - snapshot.benchmark_return_pct,
+            )
+            self.assertAlmostEqual(
+                account.return_5d_excess_pct,
+                account.return_5d_pct - snapshot.benchmark_5d_return_pct,
+            )
         for account in snapshot.accounts:
             self.assertIn(
                 account.attitude,
@@ -703,7 +716,7 @@ class MasterMemoryTest(unittest.TestCase):
             memory.sync(engine, saved_at=datetime(2026, 12, 22, 9, 41))
             daily = json.loads((Path(tmp) / "daily_returns.json").read_text(encoding="utf-8"))
             self.assertEqual(daily["inception_ts"], inception_ts.isoformat())
-            self.assertEqual(len(daily["accounts"]), 5)
+            self.assertEqual(len(daily["accounts"]), 4)
             master = json.loads((Path(tmp) / "masters" / "hft.json").read_text(encoding="utf-8"))
             self.assertEqual(master["key"], "hft")
             self.assertEqual(master["inception"]["ts"], inception_ts.isoformat())

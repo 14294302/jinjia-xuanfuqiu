@@ -418,7 +418,7 @@ def _leader_5d(snapshot: AppSnapshot) -> AccountView | None:
             return account
     if not snapshot.accounts:
         return None
-    return max(snapshot.accounts, key=lambda account: account.return_5d_pct)
+    return max(snapshot.accounts, key=lambda account: account.return_5d_excess_pct)
 
 
 def render_panel(snapshot: AppSnapshot, now: datetime | None = None) -> Image.Image:
@@ -487,11 +487,15 @@ def render_panel(snapshot: AppSnapshot, now: datetime | None = None) -> Image.Im
             d, att_text, att_tone, att_x, 152, _font(7.2, "bold"), height=14, padding=7
         )
         return_color = (
-            UP if leader.return_5d_pct > 0.0001 else DOWN if leader.return_5d_pct < -0.0001 else NEUTRAL
+            UP
+            if leader.return_5d_excess_pct > 0.0001
+            else DOWN
+            if leader.return_5d_excess_pct < -0.0001
+            else NEUTRAL
         )
         d.text(
             (WINDOW_W - 20, 152),
-            f"近5日 {fmt_pct(leader.return_5d_pct)}",
+            f"5日超额 {fmt_pct(leader.return_5d_excess_pct)}",
             font=_font(9.0, "bold"),
             fill=return_color,
             anchor="rm",
@@ -620,7 +624,7 @@ def render_ball(snapshot: AppSnapshot, now: datetime | None = None) -> Image.Ima
 
 STRATEGY_POPUP_W = 470
 OP_FONT = _font(7.9)
-HEADER_H = 54.0
+HEADER_H = 68.0
 ROW_TOP_PAD = 7.0
 ROW_TOP_LINE_H = 20.0
 ROW_GAP = 2.0
@@ -640,7 +644,9 @@ def _row_height(rows: list[list[tuple[str, float, str]]]) -> float:
 
 
 def _popup_layout(snapshot: AppSnapshot, d: _D) -> tuple[list[AccountView], list[list[list[tuple[str, float, str]]]], float]:
-    accounts = sorted(snapshot.accounts, key=lambda account: account.return_5d_pct, reverse=True)
+    accounts = sorted(
+        snapshot.accounts, key=lambda account: account.return_5d_excess_pct, reverse=True
+    )
     rows_per_account: list[list[list[tuple[str, float, str]]]] = []
     height = HEADER_H
     for account in accounts:
@@ -660,10 +666,27 @@ def render_strategy_panel(snapshot: AppSnapshot) -> Image.Image:
     d = _D(image)
     _draw_paper_frame(d, width, height)
 
-    d.text((14, 8), "五位投资大师", font=_font(12.0, "bold"), fill=TEXT, anchor="la")
-    d.text((14, 30), "三级 · 按近5日收益率排序", font=_font(8.0), fill=MUTED, anchor="la")
+    count = len(snapshot.accounts)
+    count_text = "一二三四五六七八九十"[count - 1] if 1 <= count <= 10 else str(count)
+    d.text((14, 8), f"{count_text}位投资大师", font=_font(12.0, "bold"), fill=TEXT, anchor="la")
+    d.text((14, 30), "三级 · 按近5日超额收益排序", font=_font(8.0), fill=MUTED, anchor="la")
+    if snapshot.neural_prediction_pct is None:
+        forecast = "NN 预测：模型未加载"
+    else:
+        forecast = (
+            f"NN 预测 {snapshot.neural_prediction_day.strftime('%m-%d') if snapshot.neural_prediction_day else '--'}"
+            f" {fmt_pct(snapshot.neural_prediction_pct)} · 训练截至 "
+            f"{snapshot.neural_model_train_end or '未知'} · 阈值 {snapshot.neural_threshold_pct:.2f}%"
+        )
+    d.text(
+        (14, 44),
+        _fit_text(d, forecast, _font(7.0), width - 28),
+        font=_font(7.0),
+        fill=DIM,
+        anchor="la",
+    )
     _draw_status_chip(d, snapshot, width, y0=8)
-    _draw_dashed_line(d, 14, width - 14, 47, BORDER_SOFT, dash=3, gap=4)
+    _draw_dashed_line(d, 14, width - 14, 60, BORDER_SOFT, dash=3, gap=4)
 
     if not snapshot.accounts:
         message = "正在加载策略…" if snapshot.loading else "策略数据暂不可用"
@@ -706,14 +729,14 @@ def render_strategy_panel(snapshot: AppSnapshot) -> Image.Image:
             )
             ret_color = (
                 UP
-                if account.return_5d_pct > 0.0001
+                if account.return_5d_excess_pct > 0.0001
                 else DOWN
-                if account.return_5d_pct < -0.0001
+                if account.return_5d_excess_pct < -0.0001
                 else NEUTRAL
             )
             d.text(
                 (width - 20, center_y),
-                fmt_pct(account.return_5d_pct),
+                fmt_pct(account.return_5d_excess_pct),
                 font=ret_font,
                 fill=ret_color,
                 anchor="rm",

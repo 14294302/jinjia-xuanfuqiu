@@ -66,7 +66,7 @@ class TradingEngine:
         self.max_buys_per_day = max(0, int(config.get("max_buys_per_day", 5)))
         self.max_sells_per_day = max(0, int(config.get("max_sells_per_day", 5)))
         self.entry_cooldown_minutes = max(0, int(config.get("entry_cooldown_minutes", 0)))
-        self.initial_cash_g = float(config.get("initial_cash_g", 5.0))
+        self.initial_cash_g = float(config.get("initial_cash_g", 10.0))
         self.initial_position_g = int(config.get("initial_position_g", 0))
         if self.trade_grams <= 0:
             raise EngineError("单笔克数必须大于0")
