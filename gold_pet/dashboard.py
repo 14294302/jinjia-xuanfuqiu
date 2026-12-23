@@ -65,7 +65,7 @@ def _volume_text(value: float) -> str:
 class Dashboard(tk.Toplevel):
     TABS = (
         ("overview", "大师总览"),
-        ("price", "今日金价"),
+        ("price", "3交易日金价"),
         ("chart", "净值曲线"),
         ("trades", "交易明细"),
         ("rules", "口径与规则"),
@@ -857,11 +857,11 @@ class Dashboard(tk.Toplevel):
         left = tk.Frame(header, bg=BG)
         left.pack(side="left", anchor="w")
         tk.Label(
-            left, text="今日金价", bg=BG, fg=TEXT, font=tk_font(13, "bold")
+            left, text="3交易日金价", bg=BG, fg=TEXT, font=tk_font(13, "bold")
         ).pack(anchor="w")
         tk.Label(
             left,
-            text="每10秒采样 · 00:00–24:00",
+            text="3个交易日按钟点对齐 · 今日10秒 · 历史5分钟 · 不含周末",
             bg=BG,
             fg=MUTED,
             font=tk_font(9),
@@ -872,7 +872,7 @@ class Dashboard(tk.Toplevel):
         self.price_summary_label.pack(side="right", anchor="e")
         self.price_note_label = tk.Label(
             page,
-            text="正在准备今日金价记录…",
+            text="正在准备3个交易日金价记录…",
             bg=BG,
             fg=DIM,
             font=tk_font(9),
@@ -1328,6 +1328,9 @@ class Dashboard(tk.Toplevel):
             snapshot.error,
             snapshot.status_text,
             snapshot.now.date(),
+            snapshot.price_trading_days,
+            len(snapshot.price_points_72h),
+            snapshot.price_points_72h[-1].ts if snapshot.price_points_72h else None,
             self._price_size,
             self._tab,
         )
@@ -1353,16 +1356,17 @@ class Dashboard(tk.Toplevel):
         ax.set_xlim(0, 24)
         ax.set_xticks(range(0, 25, 3))
         ax.set_xticklabels([f"{hour:02d}:00" for hour in range(0, 25, 3)])
-        ax.set_xlabel("时间（自然日 00:00–24:00）", color=MUTED, fontsize=11)
+        ax.set_xlabel("交易日内时间（00:00–24:00，3个交易日按钟点对齐）", color=MUTED, fontsize=11)
         ax.set_ylabel("元/克", color=MUTED, fontsize=11)
 
-        points = sorted(snapshot.intraday_points, key=lambda point: point.ts)
-        midnight = snapshot.now.replace(hour=0, minute=0, second=0, microsecond=0)
-        prices = [point.price for point in points]
-        hours = [(point.ts - midnight).total_seconds() / 3600.0 for point in points]
+        points = sorted(snapshot.price_points_72h, key=lambda point: point.ts)
+        trading_days = list(snapshot.price_trading_days)
+        if not trading_days:
+            trading_days = sorted({point.ts.date() for point in points})
+        prices_all = [point.price for point in points]
         quote = snapshot.quote
         prev = quote.prev_settlement if quote and quote.prev_settlement > 0 else None
-        values = list(prices) + ([prev] if prev else [])
+        values = list(prices_all) + ([prev] if prev else [])
         if values:
             low, high = min(values), max(values)
             if high - low < 0.20:
@@ -1370,23 +1374,49 @@ class Dashboard(tk.Toplevel):
                 low, high = mid - 0.10, mid + 0.10
             pad = (high - low) * 0.15
             ax.set_ylim(low - pad, high + pad)
-        if points:
-            low_for_fill = ax.get_ylim()[0]
-            ax.fill_between(hours, prices, low_for_fill, color=GOLD, alpha=0.08)
-            ax.plot(
-                hours,
-                prices,
-                color=GOLD,
-                linewidth=1.7,
-                label="今日金价",
-                solid_capstyle="round",
-            )
-            ax.scatter([hours[-1]], [prices[-1]], color=GOLD, s=24, zorder=5)
+        if points and trading_days:
+            palette = {"latest": GOLD, "previous": "#7E9BB0", "older": "#A79B86"}
+            latest_day = trading_days[-1]
+            today = snapshot.now.date()
+            today_is_latest = latest_day == today
+            for index, day in enumerate(trading_days):
+                day_points = [point for point in points if point.ts.date() == day]
+                if not day_points:
+                    continue
+                hours = [
+                    point.ts.hour + point.ts.minute / 60.0 + point.ts.second / 3600.0
+                    for point in day_points
+                ]
+                prices = [point.price for point in day_points]
+                age = len(trading_days) - 1 - index
+                color = palette["latest" if age == 0 else "previous" if age == 1 else "older"]
+                if day == today:
+                    label = f"今日 {day:%m-%d}"
+                elif today_is_latest and age == 1:
+                    label = f"昨日 {day:%m-%d}"
+                elif today_is_latest and age == 2:
+                    label = f"前日 {day:%m-%d}"
+                elif age == 0:
+                    label = f"最新 {day:%m-%d}"
+                else:
+                    label = f"{day:%m-%d}"
+                ax.plot(
+                    hours,
+                    prices,
+                    color=color,
+                    linewidth=1.75 if age == 0 else 1.35,
+                    label=label,
+                    solid_capstyle="round",
+                )
+                if day == latest_day:
+                    low_for_fill = ax.get_ylim()[0]
+                    ax.fill_between(hours, prices, low_for_fill, color=GOLD, alpha=0.06)
+                    ax.scatter([hours[-1]], [prices[-1]], color=GOLD, s=24, zorder=5)
         else:
             ax.text(
                 0.5,
                 0.55,
-                "正在加载今日金价…" if snapshot.loading else "今日暂无金价采样",
+                "正在加载3个交易日金价…" if snapshot.loading else "暂无3个交易日金价采样",
                 transform=ax.transAxes,
                 color=MUTED,
                 ha="center",
@@ -1417,21 +1447,22 @@ class Dashboard(tk.Toplevel):
             last_point = points[-1]
             self.price_summary_label.configure(
                 text=(
-                    f"已采样 {len(points)} 点 · 高 {max(prices):.2f} · 低 {min(prices):.2f}"
+                    f"近3个交易日 · {len(points)} 点 · 高 {max(prices_all):.2f} · "
+                    f"低 {min(prices_all):.2f}"
                 )
             )
             self.price_note_label.configure(
                 text=(
-                    f"最近记录 {last_point.ts.strftime('%H:%M:%S')} · 每10秒写入一次 · "
-                    f"文件：data/intraday/{snapshot.config.get('symbol', 'AU0')}_"
-                    f"{snapshot.now.date().isoformat()}.csv"
+                    f"3个交易日按钟点对齐 · 今日10秒 + 前两日5分钟K线 · 最近记录 "
+                    f"{last_point.ts.strftime('%m-%d %H:%M:%S')} · 文件：data/intraday/"
+                    f"{snapshot.config.get('symbol', 'AU0')}_{snapshot.now.date().isoformat()}.csv"
                 )
             )
         else:
-            self.price_summary_label.configure(text="等待今日采样")
+            self.price_summary_label.configure(text="等待3个交易日金价")
             self.price_note_label.configure(
                 text=(
-                    f"每10秒采样一次 · 文件：data/intraday/"
+                    f"3个交易日 · 今日每10秒采样，前两日用5分钟K线补齐 · 文件：data/intraday/"
                     f"{snapshot.config.get('symbol', 'AU0')}_{snapshot.now.date().isoformat()}.csv"
                 )
             )
@@ -1800,7 +1831,9 @@ class Dashboard(tk.Toplevel):
                 "· 当前倾向来自最新一根已收盘的 5 分钟K线；实时价只用于盯市展示，"
                 "不参与成交，也不会使用未来数据。\n"
                 "· 今日金价每10秒采样一次，写入 data/intraday/ 下的CSV；启动时用当日"
-                "浙商积存金 5 分钟K线回补，曲线x轴固定为当日 00:00–24:00。\n"
+                "浙商积存金 5 分钟K线回补。四级3交易日金价页取最近3个有行情的交易日，"
+                "只取周一至周五，周末不进入窗口；每日按00:00–24:00对齐叠加，"
+                "今日用10秒采样，前两日用归档5分钟K线补齐。\n"
                 "· 页面层级：一级是悬浮球；单击展开二级小面板；悬停二级出现三级席位榜；点击二级或三级打开四级策略台。\n"
                 "· 二级小面板只显示近5日超额收益最高的投资大师及今日操作；三级显示全部四位大师的近5日超额收益、当前态度和今日操作。\n"
                 "· 近5日收益率 = 当前权益 ÷ 5个自然日前权益 - 1；当前态度由最新5分钟信号和持仓推导，"

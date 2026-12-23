@@ -629,6 +629,18 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(len(snapshot.accounts), 4)
         self.assertEqual(len(snapshot.intraday_points), 2)
         self.assertEqual(snapshot.intraday_seq, 2)
+        self.assertTrue(snapshot.price_points_72h)
+        self.assertEqual(len(snapshot.price_trading_days), 3)
+        self.assertTrue(all(day.weekday() < 5 for day in snapshot.price_trading_days))
+        self.assertTrue(
+            all(
+                point.ts.date() in snapshot.price_trading_days
+                for point in snapshot.price_points_72h
+            )
+        )
+        self.assertTrue(
+            any(point.ts.date() < snapshot.now.date() for point in snapshot.price_points_72h)
+        )
         self.assertEqual(len(snapshot.recent_trades), min(12, sum(len(a.trades) for a in snapshot.accounts)))
         returns = [account.return_pct for account in snapshot.accounts]
         self.assertEqual(snapshot.leader_key, snapshot.accounts[returns.index(max(returns))].meta.key)

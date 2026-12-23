@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Any
 
 from .engine import TradingEngine
@@ -74,6 +74,8 @@ class AppSnapshot:
     latest_trade_any_key: str | None
     recent_trades: tuple[Trade, ...]
     intraday_points: tuple[IntradayPoint, ...]
+    price_points_72h: tuple[IntradayPoint, ...]
+    price_trading_days: tuple[date, ...]
     intraday_seq: int
     config: dict[str, Any]
     updated_at: datetime
@@ -100,6 +102,34 @@ def _account_attitude(signal: Signal | None, position: int) -> tuple[str, str]:
     if position > 0:
         return "看多", "up"
     return "观望", "flat"
+
+
+def _price_points_3_trading_days(
+    engine: TradingEngine,
+    intraday_points: tuple[IntradayPoint, ...],
+    now: datetime,
+) -> tuple[tuple[date, ...], tuple[IntradayPoint, ...]]:
+    """最近 3 个有行情的交易日；周末不进入窗口，前两日用 5 分钟K线补齐。"""
+    candidate_dates = {
+        bar.ts.date()
+        for bar in engine.bars
+        if bar.ts.date() <= now.date() and bar.ts.weekday() < 5 and bar.close > 0
+    }
+    candidate_dates.update(
+        point.ts.date()
+        for point in intraday_points
+        if point.ts.date() <= now.date() and point.ts.weekday() < 5 and point.price > 0
+    )
+    trading_days = tuple(sorted(candidate_dates)[-3:])
+    selected = set(trading_days)
+    merged: dict[datetime, IntradayPoint] = {}
+    for bar in engine.bars:
+        if bar.ts.date() in selected and bar.ts <= now and bar.close > 0:
+            merged[bar.ts] = IntradayPoint(ts=bar.ts, price=bar.close, source="5m")
+    for point in intraday_points:
+        if point.ts.date() in selected and point.ts <= now and point.price > 0:
+            merged[point.ts] = point
+    return trading_days, tuple(sorted(merged.values(), key=lambda point: point.ts))
 
 
 def make_snapshot(
@@ -151,6 +181,8 @@ def make_snapshot(
             latest_trade_any_key=None,
             recent_trades=(),
             intraday_points=tuple(sorted(intraday_points, key=lambda point: point.ts)),
+            price_points_72h=(),
+            price_trading_days=(),
             intraday_seq=intraday_seq,
             config=config,
             updated_at=now,
@@ -287,6 +319,9 @@ def make_snapshot(
         status_text_for_snapshot = "行情延迟"
         can_trade = False
     recent_trades = tuple(sorted(all_trades, key=lambda trade: trade.ts, reverse=True)[:12])
+    price_trading_days, price_points_72h = _price_points_3_trading_days(
+        engine, intraday_points, now
+    )
     return AppSnapshot(
         quote=replace(quote) if quote else None,
         accounts=tuple(accounts),
@@ -321,6 +356,8 @@ def make_snapshot(
         latest_trade_any_key=latest_any_key,
         recent_trades=recent_trades,
         intraday_points=tuple(sorted(intraday_points, key=lambda point: point.ts)),
+        price_points_72h=price_points_72h,
+        price_trading_days=price_trading_days,
         intraday_seq=intraday_seq,
         config=config,
         updated_at=now,
