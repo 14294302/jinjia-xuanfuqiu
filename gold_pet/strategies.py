@@ -50,11 +50,11 @@ STRATEGY_METAS: list[StrategyMeta] = [
         key="control",
         name="短视散户对照组",
         school="追涨杀跌对照组",
-        description="涨到日内高点追买 1g，回落且覆盖成本才卖，跌破成本不割肉；故意不预测、不优化",
+        description="每 30 分钟追涨杀跌：突破近30分钟高点买 1g，跌破近30分钟低点卖 1g，每天最多3买3卖",
         rule=(
-            "不预测、不加过滤器，专门作为对照组。5 分钟日内振幅达到 0.40% 且价格贴在当日高点时追买 1g；"
-            "持仓后从当日高点回落 0.40%，且卖出价能覆盖持仓成本与 0.40% 卖出费时才卖 1g；"
-            "跌破成本不割肉，继续持有。用短视人类的追涨杀跌行为，衬托其他三组的优势。"
+            "故意做亏的对照组，不预测、不加过滤器。价格突破前 6 根 5 分钟K线的最高价时追买 1g，"
+            "每天最多 3 笔，允许加仓至 10g；价格跌破前 6 根 5 分钟K线的最低价时卖出 1g，"
+            "每天最多 3 笔，跌破成本也照卖。用短视人类的追涨杀跌行为，衬托其他三组的优势。"
         ),
         color="#9B7E8C",
     ),
@@ -334,47 +334,38 @@ def _oversold(ctx: StrategyContext) -> StrategyDecision:
 
 
 def _control(ctx: StrategyContext) -> StrategyDecision:
-    """固定对照: 见日内高点就追买，见回落就卖；跌破成本则拿着不割肉。"""
+    """固定对照组: 突破30分钟高点就追买，跌破30分钟低点就割肉，每天最多三进三出。"""
     f = ctx.features
     i = ctx.index
+    if i < 6:
+        return _hold("对照组等待30分钟局部高低点")
     bar = f.bars[i]
-    fee = max(0.0, ctx.fee_rate)
-    day_high = f.day_high[i]
-    day_low = f.day_low[i]
-    day_open = f.day_open[i]
-    amplitude = (day_high / day_low - 1.0) if day_low > 0 else 0.0
-    range_threshold = 0.004  # 0.40% 日内振幅
-    pullback_threshold = 0.004  # 0.40% 从日内高点的回落
-    if ctx.position > 0:
-        break_even = ctx.avg_cost / (1.0 - fee) if ctx.avg_cost > 0 and fee < 1 else ctx.avg_cost
-        if bar.close < break_even:
-            return _hold(
-                f"对照组跌破成本 {ctx.avg_cost:.2f}，不割肉，继续持有"
+    window = f.bars[i - 6 : i]
+    local_high = max(item.high for item in window)
+    local_low = min(item.low for item in window)
+    buys_today = sum(1 for trade in ctx.trades_today if trade.side == BUY)
+    sells_today = sum(1 for trade in ctx.trades_today if trade.side == SELL)
+    if ctx.position > 0 and sells_today < 3 and bar.close < local_low:
+        grams = _sell_size(ctx, 1)
+        if grams > 0:
+            return _sell(
+                f"对照组：跌破近30分钟低点 {local_low:.2f}，不看成本直接割肉 {grams}g",
+                grams,
             )
-        if bar.close <= day_high * (1.0 - pullback_threshold):
-            grams = _sell_size(ctx, 1)
-            if grams > 0:
-                return _sell(
-                    f"对照组：从日内高点 {day_high:.2f} 回落 "
-                    f"{pullback_threshold * 100:.2f}%，且现价 {bar.close:.2f} 覆盖成本，卖出 {grams}g",
-                    grams,
-                )
-        return _hold(
-            f"对照组持仓，等待从高点回落并覆盖成本；今日振幅 {amplitude * 100:.2f}%"
-        )
-    if bar.close < day_open:
-        return _hold("对照组：日内走弱，不追跌")
-    if amplitude < range_threshold:
-        return _hold(f"对照组：日内振幅 {amplitude * 100:.2f}% 不够，空仓等高点")
-    if bar.close < day_high * (1.0 - 0.0002):
-        return _hold("对照组：还没到日内高点，继续等")
-    grams = _buy_size(ctx, 1)
-    if grams <= 0:
-        return _hold("对照组：到高点，但仓位已满或现金不足")
-    return _buy(
-        f"对照组：日内振幅 {amplitude * 100:.2f}%，价格贴近日内高点 {day_high:.2f}，"
-        f"追涨买入 {grams}g",
-        grams,
+    if (
+        buys_today < 3
+        and ctx.position < ctx.max_position_g
+        and bar.close > local_high
+    ):
+        grams = _buy_size(ctx, 1)
+        if grams > 0:
+            return _buy(
+                f"对照组：突破近30分钟高点 {local_high:.2f}，追涨买入 {grams}g，"
+                f"今日第 {buys_today + 1}/3 笔",
+                grams,
+            )
+    return _hold(
+        f"对照组等待局部高低点；今日已买 {buys_today}/3、卖 {sells_today}/3"
     )
 
 

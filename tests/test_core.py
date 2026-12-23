@@ -427,6 +427,21 @@ class EngineTest(unittest.TestCase):
         self.assertTrue(control.trades)
         self.assertTrue(all(trade.grams == 1 for trade in control.trades))
         self.assertTrue(any(trade.side == "BUY" for trade in control.trades))
+        buys_by_day: dict[date, int] = defaultdict(int)
+        for trade in control.trades:
+            if trade.side == "BUY":
+                buys_by_day[trade.trade_day] += 1
+        complete_days = [
+            day
+            for day in buys_by_day
+            if date(2026, 12, 14) <= day < self.now.date()
+        ]
+        for day in complete_days:
+            self.assertGreaterEqual(
+                buys_by_day[day],
+                2,
+                f"对照组 {day} 只有 {buys_by_day[day]} 笔买入，至少应有两三笔",
+            )
 
     def test_hft_is_not_gutted_to_single_trade(self) -> None:
         hft = self.engine.accounts["hft"]

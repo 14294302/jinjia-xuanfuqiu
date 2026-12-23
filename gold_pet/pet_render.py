@@ -670,7 +670,7 @@ def render_strategy_panel(snapshot: AppSnapshot) -> Image.Image:
     count_text = "一二三四五六七八九十"[count - 1] if 1 <= count <= 10 else str(count)
     d.text((14, 8), f"{count_text}位投资大师", font=_font(12.0, "bold"), fill=TEXT, anchor="la")
     d.text((14, 30), "三级 · 按近5日超额收益排序", font=_font(8.0), fill=MUTED, anchor="la")
-    forecast = "对照组：追涨杀跌 · 见高点买，回落且覆盖成本卖；不预测、不优化"
+    forecast = "对照组：每30分钟追涨杀跌 · 突破高点买、跌破低点卖 · 每天最多3买3卖"
     d.text(
         (14, 44),
         _fit_text(d, forecast, _font(7.0), width - 28),
