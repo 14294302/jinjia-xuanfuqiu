@@ -7,7 +7,6 @@ from math import sqrt
 from typing import Any
 
 from .models import Bar, DailyBar, StrategyMeta, Trade
-from .neural import load_predictor, predict_bars
 
 # 四个流派，各自独立模拟账户、独立统计人民币盈亏。
 STRATEGY_METAS: list[StrategyMeta] = [
@@ -48,16 +47,16 @@ STRATEGY_METAS: list[StrategyMeta] = [
         color="#C09378",
     ),
     StrategyMeta(
-        key="neural",
-        name="神经网络派",
-        school="本地机器学习",
-        description="日线 MLP 预测当天开盘到收盘收益，预测站上阈值才日内做多，17:20 清仓",
+        key="control",
+        name="短视散户对照组",
+        school="追涨杀跌对照组",
+        description="涨到日内高点追买 1g，回落且覆盖成本才卖，跌破成本不割肉；故意不预测、不优化",
         rule=(
-            "日线 MLP（19 个价量/形态特征，预测当日开盘到收盘收益率）只在训练截止日之后实盘推理；"
-            "09:00 首根 5 分钟 K 线预测值达到阈值（当前 0.55%）时买入 3g，17:20 清仓；"
-            "预测为负或低于阈值时空仓，不做逆势抄底。模型只在本地训练并导出权重，运行时不依赖 PyTorch。"
+            "不预测、不加过滤器，专门作为对照组。5 分钟日内振幅达到 0.40% 且价格贴在当日高点时追买 1g；"
+            "持仓后从当日高点回落 0.40%，且卖出价能覆盖持仓成本与 0.40% 卖出费时才卖 1g；"
+            "跌破成本不割肉，继续持有。用短视人类的追涨杀跌行为，衬托其他三组的优势。"
         ),
-        color="#7B86C9",
+        color="#9B7E8C",
     ),
 ]
 STRATEGY_BY_KEY: dict[str, StrategyMeta] = {meta.key: meta for meta in STRATEGY_METAS}
@@ -104,9 +103,9 @@ class Features:
     daily_macd_hist: list[float | None]
     daily_ma20_up: list[bool]
     daily_macd_up: list[bool]
-    neural_pred: list[float | None]
-    neural_threshold_pct: float
-    neural_train_end: str
+    day_open: list[float]
+    day_high: list[float]
+    day_low: list[float]
 
     @classmethod
     def build(cls, bars: list[Bar], daily: list[DailyBar] | None = None) -> "Features":
@@ -134,14 +133,23 @@ class Features:
         daily_ma20, daily_macd_hist, daily_ma20_up, daily_macd_up = _daily_bias(
             bars, daily or []
         )
-        predictor = load_predictor()
-        neural_pred = (
-            predict_bars(bars, daily or [], predictor)
-            if predictor is not None
-            else [None] * n
-        )
-        neural_threshold_pct = predictor.threshold_pct if predictor is not None else 0.0
-        neural_train_end = predictor.train_end if predictor is not None else ""
+        day_open = [0.0] * n
+        day_high = [0.0] * n
+        day_low = [0.0] * n
+        current_day = None
+        current_open = current_high = current_low = 0.0
+        for i, bar in enumerate(bars):
+            if current_day != bar.ts.date():
+                current_day = bar.ts.date()
+                current_open = bar.open
+                current_high = bar.high
+                current_low = bar.low
+            else:
+                current_high = max(current_high, bar.high)
+                current_low = min(current_low, bar.low)
+            day_open[i] = current_open
+            day_high[i] = current_high
+            day_low[i] = current_low
 
         window = 48
         donchian_high: list[float | None] = [None] * n
@@ -181,9 +189,9 @@ class Features:
             daily_macd_hist=daily_macd_hist,
             daily_ma20_up=daily_ma20_up,
             daily_macd_up=daily_macd_up,
-            neural_pred=neural_pred,
-            neural_threshold_pct=neural_threshold_pct,
-            neural_train_end=neural_train_end,
+            day_open=day_open,
+            day_high=day_high,
+            day_low=day_low,
         )
 
 
@@ -212,8 +220,8 @@ def evaluate_strategy(key: str, ctx: StrategyContext) -> StrategyDecision:
         return _oversold(ctx)
     if key == "hft":
         return _hft(ctx)
-    if key == "neural":
-        return _neural(ctx)
+    if key == "control":
+        return _control(ctx)
     raise KeyError(f"未知流派: {key}")
 
 
@@ -325,44 +333,48 @@ def _oversold(ctx: StrategyContext) -> StrategyDecision:
     )
 
 
-def _neural(ctx: StrategyContext) -> StrategyDecision:
-    """日线模型给出当日开盘到收盘的预测，只在早盘开仓、尾盘清仓。"""
+def _control(ctx: StrategyContext) -> StrategyDecision:
+    """固定对照: 见日内高点就追买，见回落就卖；跌破成本则拿着不割肉。"""
     f = ctx.features
     i = ctx.index
     bar = f.bars[i]
-    pred = f.neural_pred[i]
-    threshold = f.neural_threshold_pct
-    train_end = date.fromisoformat(f.neural_train_end) if f.neural_train_end else None
-    if train_end is not None and bar.ts.date() <= train_end:
-        return _hold(f"模型训练截止 {train_end.isoformat()}，此前不交易")
-
+    fee = max(0.0, ctx.fee_rate)
+    day_high = f.day_high[i]
+    day_low = f.day_low[i]
+    day_open = f.day_open[i]
+    amplitude = (day_high / day_low - 1.0) if day_low > 0 else 0.0
+    range_threshold = 0.004  # 0.40% 日内振幅
+    pullback_threshold = 0.004  # 0.40% 从日内高点的回落
     if ctx.position > 0:
-        if bar.ts.hour * 60 + bar.ts.minute >= 17 * 60 + 20:
-            grams = _sell_size(ctx)
-            return _sell(f"神经预测日内单，17:20 清仓，卖出 {grams}g", grams)
+        break_even = ctx.avg_cost / (1.0 - fee) if ctx.avg_cost > 0 and fee < 1 else ctx.avg_cost
+        if bar.close < break_even:
+            return _hold(
+                f"对照组跌破成本 {ctx.avg_cost:.2f}，不割肉，继续持有"
+            )
+        if bar.close <= day_high * (1.0 - pullback_threshold):
+            grams = _sell_size(ctx, 1)
+            if grams > 0:
+                return _sell(
+                    f"对照组：从日内高点 {day_high:.2f} 回落 "
+                    f"{pullback_threshold * 100:.2f}%，且现价 {bar.close:.2f} 覆盖成本，卖出 {grams}g",
+                    grams,
+                )
         return _hold(
-            f"持有神经预测多单；预测 {pred:+.2f}%"
-            if pred is not None
-            else "持有神经预测多单，等待17:20"
+            f"对照组持仓，等待从高点回落并覆盖成本；今日振幅 {amplitude * 100:.2f}%"
         )
-
-    if pred is None:
-        return _hold("神经网络模型未加载，本次不交易")
-    if (
-        bar.ts.hour == 9
-        and bar.ts.minute <= 5
-        and pred >= threshold
-    ):
-        grams = _buy_size(ctx, ctx.trade_grams or 3)
-        if grams <= 0:
-            return _hold("神经预测达到阈值，但仓位已满或现金不足")
-        return _buy(
-            f"神经网络预测当日开盘到收盘 {pred:+.2f}%，"
-            f"高于阈值 {threshold:.2f}%，买入 {grams}g",
-            grams,
-        )
-    return _hold(
-        f"神经网络预测 {pred:+.2f}%，阈值 {threshold:.2f}%，空仓等待"
+    if bar.close < day_open:
+        return _hold("对照组：日内走弱，不追跌")
+    if amplitude < range_threshold:
+        return _hold(f"对照组：日内振幅 {amplitude * 100:.2f}% 不够，空仓等高点")
+    if bar.close < day_high * (1.0 - 0.0002):
+        return _hold("对照组：还没到日内高点，继续等")
+    grams = _buy_size(ctx, 1)
+    if grams <= 0:
+        return _hold("对照组：到高点，但仓位已满或现金不足")
+    return _buy(
+        f"对照组：日内振幅 {amplitude * 100:.2f}%，价格贴近日内高点 {day_high:.2f}，"
+        f"追涨买入 {grams}g",
+        grams,
     )
 
 

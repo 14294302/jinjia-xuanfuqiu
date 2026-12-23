@@ -60,10 +60,6 @@ class AppSnapshot:
     quote_seq: int
     benchmark_return_pct: float
     benchmark_5d_return_pct: float
-    neural_prediction_pct: float | None
-    neural_prediction_day: date | None
-    neural_model_train_end: str
-    neural_threshold_pct: float
     leader_key: str | None
     leader_return_pct: float | None
     leader_5d_key: str | None
@@ -167,10 +163,6 @@ def make_snapshot(
             quote_seq=quote_seq,
             benchmark_return_pct=0.0,
             benchmark_5d_return_pct=0.0,
-            neural_prediction_pct=None,
-            neural_prediction_day=None,
-            neural_model_train_end="",
-            neural_threshold_pct=0.0,
             leader_key=None,
             leader_return_pct=None,
             leader_5d_key=None,
@@ -220,10 +212,6 @@ def make_snapshot(
         (valuation_price / benchmark_5d_baseline - 1.0) * 100.0
         if benchmark_5d_baseline > 0
         else 0.0
-    )
-    neural_prediction_pct = engine.features.neural_pred[-1] if engine.features.neural_pred else None
-    neural_prediction_day = (
-        engine.features.bars[-1].ts.date() if engine.features.bars else None
     )
     for key, state in engine.accounts.items():
         all_trades.extend(state.trades)
@@ -342,10 +330,6 @@ def make_snapshot(
         quote_seq=quote_seq,
         benchmark_return_pct=benchmark,
         benchmark_5d_return_pct=benchmark_5d,
-        neural_prediction_pct=neural_prediction_pct,
-        neural_prediction_day=neural_prediction_day,
-        neural_model_train_end=engine.features.neural_train_end,
-        neural_threshold_pct=engine.features.neural_threshold_pct,
         leader_key=leader_key,
         leader_return_pct=leader_return,
         leader_5d_key=leader_5d_key,

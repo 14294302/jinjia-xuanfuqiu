@@ -400,11 +400,11 @@ class EngineTest(unittest.TestCase):
     def test_new_strategy_roster(self) -> None:
         self.assertEqual(
             [meta.key for meta in STRATEGY_METAS],
-            ["grid", "oversold", "hft", "neural"],
+            ["grid", "oversold", "hft", "control"],
         )
         self.assertEqual(
             [meta.name for meta in STRATEGY_METAS],
-            ["网格波段派", "极端超跌派", "高频短线派", "神经网络派"],
+            ["网格波段派", "极端超跌派", "高频短线派", "短视散户对照组"],
         )
 
     def test_new_feature_columns(self) -> None:
@@ -416,10 +416,17 @@ class EngineTest(unittest.TestCase):
         self.assertIsNotNone(features.daily_macd_hist[-1])
         self.assertIsInstance(features.daily_ma20_up[-1], bool)
         self.assertIsInstance(features.daily_macd_up[-1], bool)
-        self.assertEqual(len(features.neural_pred), len(self.bars))
-        self.assertIsNotNone(features.neural_pred[-1])
-        self.assertGreater(features.neural_threshold_pct, 0.0)
-        self.assertTrue(features.neural_train_end)
+        self.assertEqual(len(features.day_high), len(self.bars))
+        self.assertEqual(len(features.day_low), len(self.bars))
+        self.assertEqual(len(features.day_open), len(self.bars))
+        self.assertGreaterEqual(features.day_high[-1], features.day_low[-1])
+        self.assertGreater(features.day_open[-1], 0.0)
+
+    def test_control_stays_one_gram_short_horizon(self) -> None:
+        control = self.engine.accounts["control"]
+        self.assertTrue(control.trades)
+        self.assertTrue(all(trade.grams == 1 for trade in control.trades))
+        self.assertTrue(any(trade.side == "BUY" for trade in control.trades))
 
     def test_hft_is_not_gutted_to_single_trade(self) -> None:
         hft = self.engine.accounts["hft"]

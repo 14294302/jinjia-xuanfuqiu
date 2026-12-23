@@ -670,14 +670,7 @@ def render_strategy_panel(snapshot: AppSnapshot) -> Image.Image:
     count_text = "一二三四五六七八九十"[count - 1] if 1 <= count <= 10 else str(count)
     d.text((14, 8), f"{count_text}位投资大师", font=_font(12.0, "bold"), fill=TEXT, anchor="la")
     d.text((14, 30), "三级 · 按近5日超额收益排序", font=_font(8.0), fill=MUTED, anchor="la")
-    if snapshot.neural_prediction_pct is None:
-        forecast = "NN 预测：模型未加载"
-    else:
-        forecast = (
-            f"NN 预测 {snapshot.neural_prediction_day.strftime('%m-%d') if snapshot.neural_prediction_day else '--'}"
-            f" {fmt_pct(snapshot.neural_prediction_pct)} · 训练截至 "
-            f"{snapshot.neural_model_train_end or '未知'} · 阈值 {snapshot.neural_threshold_pct:.2f}%"
-        )
+    forecast = "对照组：追涨杀跌 · 见高点买，回落且覆盖成本卖；不预测、不优化"
     d.text(
         (14, 44),
         _fit_text(d, forecast, _font(7.0), width - 28),

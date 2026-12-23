@@ -425,8 +425,8 @@ class Dashboard(tk.Toplevel):
             )
         info_card = self._build_info_card(cards_frame)
         info_card.grid(row=1, column=2, sticky="nsew", padx=6, pady=6)
-        forecast_card = self._build_forecast_card(cards_frame)
-        forecast_card.grid(row=1, column=1, sticky="nsew", padx=6, pady=6)
+        control_card = self._build_control_card(cards_frame)
+        control_card.grid(row=1, column=1, sticky="nsew", padx=6, pady=6)
 
         self.notice_label = tk.Label(
             page,
@@ -724,58 +724,59 @@ class Dashboard(tk.Toplevel):
         self.bench_start_label.grid(row=2, column=0, sticky="ew", pady=(7, 2))
         return card
 
-    def _build_forecast_card(self, parent: tk.Misc) -> tk.Frame:
+    def _build_control_card(self, parent: tk.Misc) -> tk.Frame:
         card = tk.Frame(
             parent,
             bg=PANEL,
             highlightbackground=BORDER,
             highlightthickness=1,
         )
-        self._sketch_strip(card, "#7B86C9", width=8)
+        self._sketch_strip(card, "#9B7E8C", width=8)
         body = tk.Frame(card, bg=PANEL)
         body.pack(side="left", fill="both", expand=True, padx=(10, 10), pady=(8, 7))
         body.grid_columnconfigure(0, weight=1)
         header = tk.Frame(body, bg=PANEL)
         header.grid(row=0, column=0, sticky="ew")
-        tk.Label(header, text="神经网络预测", bg=PANEL, fg=TEXT, font=tk_font(13, "bold")).pack(
+        tk.Label(header, text="对照组", bg=PANEL, fg=TEXT, font=tk_font(13, "bold")).pack(
             side="left"
         )
         tk.Label(
             header,
-            text="日线 MLP",
+            text="不预测",
             bg=PANEL_3,
             fg=MUTED,
             font=tk_font(8),
             padx=5,
             pady=1,
         ).pack(side="left", padx=(6, 0))
-        self.forecast_label = tk.Label(
+        tk.Label(
             body,
-            text="--",
+            text="追涨杀跌",
             bg=PANEL,
-            fg=NEUTRAL,
-            font=tk_font(17, "bold", numeric=True),
-        )
-        self.forecast_label.grid(row=1, column=0, sticky="w", pady=(8, 0))
-        self.forecast_state_label = tk.Label(
+            fg=TEXT,
+            font=tk_font(16, "bold"),
+        ).grid(row=1, column=0, sticky="w", pady=(8, 0))
+        tk.Label(
             body,
-            text="模型加载中",
+            text="短视人类 · 不优化",
             bg=PANEL,
             fg=MUTED,
             font=tk_font(9, "bold"),
-        )
-        self.forecast_state_label.grid(row=2, column=0, sticky="w", pady=(0, 4))
-        self.forecast_note_label = tk.Label(
+        ).grid(row=2, column=0, sticky="w", pady=(0, 4))
+        tk.Label(
             body,
-            text="当日开盘→收盘收益率预测 · 19 特征",
+            text=(
+                "涨到日内高点追买 1g；\n"
+                "从高点回落且覆盖成本才卖 1g；\n"
+                "跌破成本继续持有，用来衬托其他三组。"
+            ),
             bg=PANEL,
             fg=TEXT_SOFT,
             font=tk_font(8),
             justify="left",
             anchor="w",
             wraplength=280,
-        )
-        self.forecast_note_label.grid(row=3, column=0, sticky="ew")
+        ).grid(row=3, column=0, sticky="ew")
         return card
 
     def _update_wraplength(self, width: int, labels: tuple[tk.Label, ...]) -> None:
@@ -1100,8 +1101,6 @@ class Dashboard(tk.Toplevel):
             snapshot.leader_5d_return_pct,
             snapshot.benchmark_return_pct,
             snapshot.benchmark_5d_return_pct,
-            snapshot.neural_prediction_pct,
-            snapshot.neural_prediction_day,
             snapshot.current_trade_day,
             account_bits,
         )
@@ -1111,7 +1110,6 @@ class Dashboard(tk.Toplevel):
         self._refresh_price_card(snapshot)
         self._refresh_cards(snapshot)
         self._refresh_info_card(snapshot)
-        self._refresh_forecast_card(snapshot)
         self._refresh_attitude_rail(snapshot)
         if snapshot.error:
             self.notice_label.configure(
@@ -1287,35 +1285,6 @@ class Dashboard(tk.Toplevel):
                 f"{fmt_price(snapshot.start_price)}\n"
                 f"初始权益 {fmt_money(snapshot.initial_capital)}"
                 f" · 5日基准 {fmt_pct(snapshot.benchmark_5d_return_pct)}"
-            )
-        )
-
-    def _refresh_forecast_card(self, snapshot: AppSnapshot) -> None:
-        prediction = snapshot.neural_prediction_pct
-        if prediction is None:
-            self.forecast_label.configure(text="--", fg=NEUTRAL)
-            self.forecast_state_label.configure(text="模型未加载", fg=MUTED)
-            self.forecast_note_label.configure(
-                text="日线 MLP · 19 特征 → 32/16 → 1 输出"
-            )
-            return
-        color = pnl_color(prediction)
-        self.forecast_label.configure(text=fmt_pct(prediction), fg=color)
-        day = (
-            snapshot.neural_prediction_day.strftime("%m-%d")
-            if snapshot.neural_prediction_day
-            else "--"
-        )
-        threshold = snapshot.neural_threshold_pct
-        state = "达到做多阈值" if prediction >= threshold else "低于阈值 · 空仓"
-        self.forecast_state_label.configure(
-            text=f"{day} 开盘→收盘 · {state}",
-            fg=pnl_color(prediction) if prediction >= threshold else MUTED,
-        )
-        self.forecast_note_label.configure(
-            text=(
-                f"训练截至 {snapshot.neural_model_train_end or '未知'}"
-                f" · 阈值 {threshold:.2f}%\n高置信才做多，17:20 清仓"
             )
         )
 
@@ -1861,8 +1830,9 @@ class Dashboard(tk.Toplevel):
             (
                 "body",
                 f"· 卖出一次的成本是成交额的 {float(cfg.get('sell_fee_rate', 0.004)) * 100:.2f}%。"
-                "一次买入再卖出的保本涨幅约 0.402%，所以高频、神经网络等策略要求盈利目标高于这笔卖出费；"
-                "超跌派在极低位置分批买；神经网络派只在模型预测站上阈值时做多，其余时间空仓；"
+                "一次买入再卖出的保本涨幅约 0.402%，所以高频等策略要求盈利目标高于这笔卖出费；"
+                "超跌派在极低位置分批买；对照组专门反过来做：见日内高点追买，回落且覆盖成本才卖，"
+                "跌破成本继续持有，用来衬托其他三组的优势；"
                 "网格每 0.80% 加一格、成本反弹 1.00% 才止盈，留出约 0.60% 的净利空间。\n"
                 f"· 满仓 {cfg.get('max_position_g', 10)}g 后不再响应买入倾向，空仓时不再响应卖出倾向；"
                 "买入或卖出次数达到当日上限后，该方向的剩余信号只展示、不成交。\n",
